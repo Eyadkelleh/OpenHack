@@ -10,6 +10,11 @@ export const providerDefinitions: Record<ProviderId, {label: string; defaultMode
   "claude-code": {label: "Claude Code", defaultModel: "claude-opus-4-8", description: "Uses your installed Claude Code CLI and its Claude login. Your plan's usage limits apply.", pentests: false},
   "grok-build": {label: "Grok Build", defaultModel: "grok-4.7", description: "Uses your Cursor API key through the Grok Build SDK, which runs on Node 22.13 or later. Billed to your Cursor account. Scans only.", pentests: false},
 };
+/** Providers that can run pentests (custom endpoints can too). Grok Build joins when its isolation is confirmed. */
+export const PENTEST_PROVIDERS = providerIds.filter(id => providerDefinitions[id].pentests);
+/** "OpenAI API, Morph or a custom OpenAI-compatible endpoint": what pentests can run on. */
+export const PENTEST_PROVIDERS_TEXT = [...PENTEST_PROVIDERS.map(id => providerDefinitions[id].label), "a custom OpenAI-compatible endpoint"].join(", ").replace(/, (?=[^,]*$)/, " or ");
+
 
 /** Morph's OpenAI-compatible API. */
 export const MORPH_BASE_URL = "https://api.morphllm.com/v1";

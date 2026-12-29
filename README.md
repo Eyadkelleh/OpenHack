@@ -162,6 +162,15 @@ What a pentest needs:
 
 Nothing else is installed by hand. The pentest engine runs in its own container, so no Python is needed. Its three images (the engine, the agent's sandbox with a browser and testing tools, and the egress proxy) are downloaded before the first pentest and reused after that; a build that has not been published builds them locally instead.
 
+### Pentests on Grok Build (not available yet)
+
+Grok Build cannot run pentests in this release. Support is built but stays off until a test run confirms that the model has no tools of its own. When it is on, this is how it works:
+
+- **What goes to Cursor.** The model runs on Cursor's servers, so every prompt of the test goes to Cursor: the target's URL, scope and responses, and the test accounts' usernames, passwords and headers when the tester uses them. The Cursor key stays in OpenHack on your machine; the pentest container gets only a token for its run. The dashboard and the Assistant's approval card say this where you confirm a run, and a run starts only from a confirmation that said it.
+- **Cost.** OpenHack can't see Cursor's prices, so it can't show or limit a run's cost in money; Cursor bills your account. Each run instead stops at a limit on model calls (500 by default, at most 5,000) and tokens (20 million by default, at most 200 million), which you set in the pentest's Settings. Every call counts, retries and parallel testers included. A run that reaches a limit ends with the findings confirmed until then and can't be resumed.
+- **Isolation.** Every model turn runs with no tools; the tools the tester uses run in the sandbox, behind the scope proxy, with the `X-OpenHack-Engagement` header, as with any other provider. A turn that tries a tool of its own, or that OpenHack can't read, stops the run for good.
+- **Systems.** macOS and Windows with Docker Desktop. Native Linux is not supported yet: its containers can't reach the address OpenHack serves the model on.
+
 ### Email verification (optional OpenHack sign-in)
 
 This feature is off by default while the hosted mailbox is being set up; start OpenHack with `OPENHACK_ACCOUNT=1` to turn it on.
