@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { z } from "zod";
 import { runCli, type CliRunner } from "../cli-process";
 import { KeyRejectedError } from "../models";
-import { callSidecar, NativeToolError } from "./client";
+import { callSidecar, UnsafeSidecarOutput } from "./client";
 import { prepareRuntime } from "./runtime";
 
 /**
@@ -22,8 +22,10 @@ export interface BridgeOptions {
   reasoning?: string;
   runner?: CliRunner;
   prepare?: (signal: AbortSignal) => Promise<string>;
-  /** The address to listen on. Loopback unless the engine's container cannot reach it. */
+  /** The loopback address to listen on; any other address is refused. */
   host?: string;
+  /** The system OpenHack runs on (tests). Native Linux is refused until its networking is decided. */
+  platform?: NodeJS.Platform;
   /** Sidecar turns at once; the rest wait their turn. */
   concurrency?: number;
   turnTimeoutMs?: number;
@@ -161,23 +163,21 @@ const TYPES: Record<string, (value: unknown) => boolean> = {
   null: value => value === null,
 };
 
-/** The checks the engine's tool schemas rely on: required fields, no extra fields when closed, and field types. */
-function argumentIssue(tool: Tool, args: Record<string, unknown>): string | undefined {
-  const schema = tool.parameters;
+/**
+ * The checks the engine's schemas rely on, for an object: required fields, no extra fields when
+ * closed, and field types. Field names come from the schema, never from the model's value.
+ */
+function shapeIssue(schema: Record<string, unknown> | undefined, value: Record<string, unknown>, label: string): string | undefined {
   if (!schema) return undefined;
   const properties = isRecord(schema.properties) ? schema.properties : {};
   const required = Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === "string") : [];
-  const missing = required.find(name => !(name in args));
-  if (missing) return `${tool.name}.arguments is missing ${missing}`;
-  if (schema.additionalProperties === false) {
-    const extra = Object.keys(args).find(name => !(name in properties));
-    if (extra !== undefined) return `${tool.name}.arguments has a field the tool does not take`;
-  }
-  for (const [name, value] of Object.entries(args)) {
-    const property = properties[name];
-    if (!isRecord(property)) continue;
-    const types = (Array.isArray(property.type) ? property.type : [property.type]).filter((item): item is string => typeof item === "string" && item in TYPES);
-    if (types.length && !types.some(type => TYPES[type]!(value))) return `${tool.name}.arguments.${name} has the wrong type`;
+  const missing = required.find(name => !Object.hasOwn(value, name));
+  if (missing) return `${label} is missing ${missing}`;
+  if (schema.additionalProperties === false && Object.keys(value).some(name => !Object.hasOwn(properties, name))) return `${label} has a field the schema does not allow`;
+  for (const [name, property] of Object.entries(properties)) {
+    if (!Object.hasOwn(value, name) || !isRecord(property)) continue;
+    const types = (Array.isArray(property.type) ? property.type : [property.type]).filter((item): item is string => typeof item === "string" && Object.hasOwn(TYPES, item));
+    if (types.length && !types.some(type => TYPES[type]!(value[name]))) return `${label}.${name} has the wrong type`;
   }
   return undefined;
 }
@@ -207,14 +207,22 @@ export function decodeEnvelope(turn: Turn, structured: unknown, replyText: strin
       if (!tool) throw new BridgeRequestError(`calls[${index}] names a tool that was not offered`);
       const args = typeof call.arguments === "string" ? (() => { try { return JSON.parse(call.arguments as string) as unknown; } catch { return undefined; } })() : call.arguments;
       if (!isRecord(args)) throw new BridgeRequestError(`calls[${index}].arguments must be an object`);
-      const issue = argumentIssue(tool, args);
+      const issue = shapeIssue(tool.parameters, args, `${tool.name}.arguments`);
       if (issue) throw new BridgeRequestError(`calls[${index}]: ${issue}`);
       return { id: `call_${randomBytes(12).toString("hex")}`, type: "function", function: { name: tool.name, arguments: JSON.stringify(args) } };
     });
     return { content: null, toolCalls };
   }
   if (response.kind === "message" && turn.allowMessage && !turn.resultSchema && typeof response.content === "string") return { content: response.content, toolCalls: [] };
-  if (response.kind === "result" && turn.allowMessage && turn.resultSchema && "result" in response) return { content: JSON.stringify(response.result), toolCalls: [] };
+  if (response.kind === "result" && turn.allowMessage && turn.resultSchema && Object.hasOwn(response, "result")) {
+    const result = response.result;
+    if (turn.resultSchema.type === "object") {
+      if (!isRecord(result)) throw new BridgeRequestError("result must be an object");
+      const issue = shapeIssue(turn.resultSchema, result, "result");
+      if (issue) throw new BridgeRequestError(issue);
+    }
+    return { content: JSON.stringify(result), toolCalls: [] };
+  }
   throw new BridgeRequestError("response.kind is not one this turn allows");
 }
 
@@ -251,14 +259,25 @@ class Slots {
 interface Failure { status: number; code: string; message: string }
 const failure = (status: number, code: string, message: string): Failure => ({ status, code, message });
 
+const UNSAFE = failure(403, "native_tool", "Grok Build attempted a native tool action, or sent output OpenHack could not check, so the bridge stopped for this run.");
+
 function upstreamFailure(error: unknown): Failure {
-  if (error instanceof NativeToolError) return failure(403, "native_tool", "Grok Build attempted a native tool action, so the bridge stopped for this run.");
+  if (error instanceof UnsafeSidecarOutput) return UNSAFE;
   if (error instanceof KeyRejectedError) return failure(401, "upstream_key_rejected", "Cursor rejected the Grok Build API key.");
   const message = error instanceof Error ? error.message : "";
   if (/rate limited/.test(message)) return failure(429, "rate_limited", "Grok Build is rate limited.");
   if (/timed out/.test(message)) return failure(504, "timeout", "Grok Build timed out on this turn.");
-  if (/Node/.test(message)) return failure(503, "runtime_unavailable", "The Grok Build runtime could not run. Install Node 22.13 or later.");
+  if (/Install Node/.test(message)) return failure(503, "runtime_unavailable", "The Grok Build runtime could not run. Install Node 22.13 or later.");
   return failure(502, "upstream_failed", "Grok Build could not complete this turn.");
+}
+
+/** Only loopback: the bridge must never be reachable from another machine. */
+const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
+/** The names the engine (on this machine, or in its container through Docker) reaches the bridge by. */
+const HOST_NAMES = new Set(["127.0.0.1", "localhost", "[::1]", "host.docker.internal"]);
+function knownHost(header: string | undefined, port: number): boolean {
+  const match = header?.toLowerCase().match(/^(\[[^\]]+\]|[^:]+):(\d+)$/);
+  return !!match && HOST_NAMES.has(match[1]!) && Number(match[2]) === port;
 }
 
 function send(res: ServerResponse, status: number, body: unknown): void {
@@ -283,6 +302,10 @@ async function readBody(req: IncomingMessage, limit: number): Promise<string> {
 /** Starts the bridge for one pentest run. Close it when the run ends: its token then means nothing. */
 export async function startPentestBridge(options: BridgeOptions): Promise<PentestBridge> {
   if (!options.key.trim()) throw new Error("Connect a Grok Build API key in Settings or set GROK_BUILD_API_KEY.");
+  const listen = options.host ?? "127.0.0.1";
+  if (!LOOPBACK.has(listen)) throw new Error("The Grok Build pentest bridge listens only on this machine's loopback address.");
+  // Docker on Linux reaches the host through its bridge network, which cannot reach loopback.
+  if ((options.platform ?? process.platform) === "linux") throw new Error("Grok Build pentests are not supported on Linux yet: the pentest container cannot reach OpenHack's loopback address there. Use OpenAI, Morph or a custom endpoint.");
   const token = `ohb_${randomBytes(32).toString("base64url")}`;
   const runner = options.runner ?? runCli;
   const prepare = options.prepare ?? ((signal: AbortSignal) => prepareRuntime({ signal }));
@@ -290,6 +313,13 @@ export async function startPentestBridge(options: BridgeOptions): Promise<Pentes
   const lifetime = new AbortController();
   const usage: BridgeUsage = { turns: 0, input: 0, output: 0, cached: 0 };
   let stopped: Failure | undefined;
+  // Runs while the unsafe line is read: every turn is aborted and every later request refused from then on.
+  const lockout = () => {
+    if (stopped === UNSAFE) return;
+    stopped = UNSAFE;
+    lifetime.abort(new Error("stopped"));
+    options.onViolation?.();
+  };
 
   const turn = async (body: unknown, signal: AbortSignal): Promise<Reply> => {
     const encoded = encodeTurn(body);
@@ -302,7 +332,7 @@ export async function startPentestBridge(options: BridgeOptions): Promise<Pentes
         if (stopped) throw stopped;
         final = await callSidecar(
           { action: "run", apiKey: options.key, model: options.model, ...(options.reasoning ? { reasoning: options.reasoning } : {}), prompt: encoded.prompt + correction, outputSchema: encoded.outputSchema },
-          { runner, prepare, signal, timeoutMs: options.turnTimeoutMs ?? DEFAULT_TURN_MS },
+          { runner, prepare, signal, timeoutMs: options.turnTimeoutMs ?? DEFAULT_TURN_MS, onUnsafe: lockout },
         );
       } finally { release(); }
       if (final.type !== "result") throw failure(502, "upstream_failed", "Grok Build could not complete this turn.");
@@ -324,6 +354,7 @@ export async function startPentestBridge(options: BridgeOptions): Promise<Pentes
     if (stopped) return sendFailure(res, stopped);
     // Browsers send Origin; the engine's client does not. A page can never use the bridge, token or not.
     if (req.headers.origin !== undefined) return sendFailure(res, failure(403, "forbidden", "Browsers cannot use the pentest bridge."));
+    if (!knownHost(req.headers.host, port)) return sendFailure(res, failure(403, "forbidden", "The pentest bridge answers only to this machine's names."));
     if (!authorized(req.headers.authorization, token)) return sendFailure(res, failure(401, "unauthorized", "The pentest bridge token is missing or wrong."));
     const path = (req.url ?? "").split("?")[0];
     if (path !== "/v1/chat/completions") return sendFailure(res, failure(404, "not_found", "The pentest bridge serves only POST /v1/chat/completions."));
@@ -342,22 +373,24 @@ export async function startPentestBridge(options: BridgeOptions): Promise<Pentes
         usage: { prompt_tokens: reply.usage?.input ?? 0, completion_tokens: reply.usage?.output ?? 0, total_tokens: (reply.usage?.input ?? 0) + (reply.usage?.output ?? 0), prompt_tokens_details: { cached_tokens: reply.usage?.cached ?? 0 } },
       });
     } catch (error) {
+      if (error instanceof UnsafeSidecarOutput) lockout();
+      if (stopped === UNSAFE) return sendFailure(res, UNSAFE);
       if (signal.aborted) return sendFailure(res, failure(499, "closed", "The request was closed."));
       if (error instanceof BridgeRequestError) return sendFailure(res, failure(400, "invalid_request", error.message));
       if (error && typeof error === "object" && "status" in error && "code" in error) return sendFailure(res, error as Failure);
-      const mapped = upstreamFailure(error);
-      if (mapped.code === "native_tool" && !stopped) { stopped = mapped; lifetime.abort(new Error("stopped")); options.onViolation?.(); }
-      sendFailure(res, mapped);
+      sendFailure(res, upstreamFailure(error));
     }
   };
+  let port = 0;
 
   const server = createServer((req, res) => { void handle(req, res).catch(() => sendFailure(res, failure(500, "internal", "The pentest bridge failed."))); });
   server.requestTimeout = 0;
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen({ host: options.host ?? "127.0.0.1", port: 0 }, () => { server.off("error", reject); resolve(); });
+    server.listen({ host: listen, port: 0 }, () => { server.off("error", reject); resolve(); });
   });
   const address = server.address() as AddressInfo;
+  port = address.port;
   const host = address.family === "IPv6" ? `[${address.address}]` : address.address;
   let closing: Promise<void> | undefined;
   return {

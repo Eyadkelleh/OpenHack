@@ -28,12 +28,18 @@ const lineSchema = z.discriminatedUnion("type", [
 ]);
 type SidecarLine = z.infer<typeof lineSchema>;
 
-function parseLine(line: string): SidecarLine {
-  try { return lineSchema.parse(JSON.parse(line)); } catch { throw new Error("Grok Build returned an invalid event; the scan was stopped."); }
-}
+/** Sidecar output that shows, or could hide, the model acting on its own. */
+export class UnsafeSidecarOutput extends Error {}
 /** The model tried to act on its own (a tool, shell, file or fetch event): the call was stopped. */
-export class NativeToolError extends Error {
+export class NativeToolError extends UnsafeSidecarOutput {
   constructor() { super("Grok Build attempted a native tool action. The scan was stopped."); this.name = "NativeToolError"; }
+}
+/** A line OpenHack could not read, so could not check: treated like a native action. */
+export class InvalidSidecarEvent extends UnsafeSidecarOutput {
+  constructor() { super("Grok Build returned an invalid event; the scan was stopped."); this.name = "InvalidSidecarEvent"; }
+}
+function parseLine(line: string): SidecarLine {
+  try { return lineSchema.parse(JSON.parse(line)); } catch { throw new InvalidSidecarEvent(); }
 }
 const nativeTool = () => new NativeToolError();
 export function sidecarError(kind: string): Error {
@@ -63,34 +69,48 @@ export function sidecarEnvironment(home: string, source: NodeJS.ProcessEnv = pro
   };
 }
 
-export interface SidecarCall { runner: CliRunner; prepare: (signal: AbortSignal) => Promise<string>; signal: AbortSignal; timeoutMs?: number }
+export interface SidecarCall {
+  runner: CliRunner; prepare: (signal: AbortSignal) => Promise<string>; signal: AbortSignal; timeoutMs?: number;
+  /** Called once, while the line is read, for output that shows or could hide a native action. */
+  onUnsafe?: (error: UnsafeSidecarOutput) => void;
+}
 export type { SidecarLine };
 
-/** One sidecar process: the request (with the key) on stdin, JSON lines back. */
+/**
+ * One sidecar process: the request (with the key) on stdin, JSON lines back.
+ * Unsafe output wins over every other outcome, including a cancelled or timed-out call.
+ */
 export async function callSidecar(request: Record<string, unknown>, call: SidecarCall): Promise<SidecarLine> {
   const sidecar = await call.prepare(call.signal);
   const home = await mkdtemp(join(tmpdir(), "openhack-grok-home-"));
+  let unsafe: UnsafeSidecarOutput | undefined;
+  const flag = (error: UnsafeSidecarOutput) => {
+    if (!unsafe) { unsafe = error; call.onUnsafe?.(error); }
+    return unsafe;
+  };
+  const check = (line: string): SidecarLine => {
+    let parsed: SidecarLine;
+    try { parsed = parseLine(line); } catch (error) { throw flag(error as InvalidSidecarEvent); }
+    if (parsed.type === "violation" || (parsed.type === "event" && !ALLOWED_EVENTS.has(parsed.kind))) throw flag(nativeTool());
+    return parsed;
+  };
   try {
-    const onStdoutLine = (line: string) => {
-      if (!line.trim()) return;
-      const parsed = parseLine(line);
-      if (parsed.type === "violation" || (parsed.type === "event" && !ALLOWED_EVENTS.has(parsed.kind))) throw nativeTool();
-    };
+    const onStdoutLine = (line: string) => { if (line.trim()) check(line); };
     const result = await call.runner({ command: "node", args: ["--no-warnings", sidecar], cwd: home, input: JSON.stringify(request), env: sidecarEnvironment(home), signal: call.signal, timeoutMs: call.timeoutMs, onStdoutLine })
       .catch(error => {
+        if (unsafe) throw unsafe;
         call.signal.throwIfAborted();
         const message = error instanceof Error ? error.message : "";
-        if (/native tool|invalid event/.test(message)) throw error;
         if (/timed out/.test(message)) throw new Error("Grok Build timed out; this pass is incomplete.");
         if (/exceeded its limit/.test(message)) throw new Error("Grok Build output exceeded its limit; this pass is incomplete.");
-        throw new Error("Node could not run the Grok Build runtime. Install Node 22.13 or later.");
+        if (/could not start/.test(message)) throw new Error("Node could not run the Grok Build runtime. Install Node 22.13 or later.");
+        throw new Error("The Grok Build runtime failed; this pass is incomplete.");
       });
+    const lines = result.stdout.split(/\r?\n/).filter(line => line.trim()).map(check);
+    if (unsafe) throw unsafe;
     call.signal.throwIfAborted();
-    const lines = result.stdout.split(/\r?\n/).filter(line => line.trim()).map(parseLine);
-    if (lines.some(line => line.type === "violation" || (line.type === "event" && !ALLOWED_EVENTS.has(line.kind)))) throw nativeTool();
     const final = lines.findLast(line => line.type !== "event");
     if (final?.type === "error") throw sidecarError(final.kind);
-    if (final?.type === "violation") throw nativeTool();
     if (!final || result.exitCode !== 0) throw sidecarError("Failed");
     return final;
   } finally { await rm(home, { recursive: true, force: true }); }

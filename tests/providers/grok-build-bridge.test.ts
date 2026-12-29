@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { request } from "node:http";
 import type { CliRequest, CliRunner } from "../../src/providers/cli-process";
 import { decodeEnvelope, encodeTurn, grokBuildPentestBridge, startPentestBridge, type PentestBridge } from "../../src/providers/grok-build/bridge";
 
@@ -46,7 +47,7 @@ async function post(bridge: PentestBridge, body: unknown, headers: Record<string
 
 async function withBridge(outputs: string[], run: (bridge: PentestBridge, requests: CliRequest[], violations: number[]) => Promise<void>) {
   const requests: CliRequest[] = [], violations: number[] = [];
-  const bridge = await startPentestBridge({ key: KEY, model: "grok-4.7", reasoning: "high", runner: runner(outputs, requests), prepare, onViolation: () => { violations.push(1); } });
+  const bridge = await startPentestBridge({ key: KEY, model: "grok-4.7", reasoning: "high", runner: runner(outputs, requests), prepare, platform: "darwin", onViolation: () => { violations.push(1); } });
   try { await run(bridge, requests, violations); } finally { await bridge.close(); }
 }
 
@@ -69,6 +70,11 @@ describe("Grok Build pentest bridge: envelope", () => {
     expect(formatted.resultSchema).toBeDefined();
     expect(decodeEnvelope(formatted, { response: { kind: "result", result: { findings: [] } } }, "")).toMatchObject({ content: "{\"findings\":[]}", toolCalls: [] });
     expect(() => decodeEnvelope(formatted, calls({ name: "bash", arguments: { command: "id" } }), "")).toThrow("not one this turn allows");
+    const strict = encodeTurn(chat({ tool_choice: "none", response_format: { type: "json_schema", json_schema: { name: "findings", schema: { type: "object", properties: { findings: { type: "array" } }, required: ["findings"], additionalProperties: false } } } }));
+    expect(() => decodeEnvelope(strict, { response: { kind: "result", result: {} } }, "")).toThrow("result is missing findings");
+    expect(() => decodeEnvelope(strict, { response: { kind: "result", result: { findings: "none" } } }, "")).toThrow("wrong type");
+    expect(() => decodeEnvelope(strict, { response: { kind: "result", result: { findings: [], extra: 1 } } }, "")).toThrow("does not allow");
+    expect(() => decodeEnvelope(strict, { response: { kind: "result", result: "[]" } }, "")).toThrow("must be an object");
   });
 
   test("refuses streaming, forced named tools and unknown roles", () => {
@@ -85,8 +91,11 @@ describe("Grok Build pentest bridge: envelope", () => {
     expect(reply.toolCalls[0]!.id).toMatch(/^call_[0-9a-f]{24}$/);
     expect(() => decodeEnvelope(turn, calls({ name: "shell", arguments: { command: "id" } }), "")).toThrow("not offered");
     expect(() => decodeEnvelope(turn, calls({ name: "bash", arguments: {} }), "")).toThrow("missing command");
-    expect(() => decodeEnvelope(turn, calls({ name: "bash", arguments: { command: "id", host: "x" } }), "")).toThrow("does not take");
+    expect(() => decodeEnvelope(turn, calls({ name: "bash", arguments: { command: "id", host: "x" } }), "")).toThrow("does not allow");
     expect(() => decodeEnvelope(turn, calls({ name: "bash", arguments: { command: 1 } }), "")).toThrow("wrong type");
+    // Inherited names are not fields of a closed schema.
+    expect(() => decodeEnvelope(turn, calls({ name: "bash", arguments: { command: "id", constructor: "x" } }), "")).toThrow("does not allow");
+    expect(() => decodeEnvelope(turn, calls({ name: "bash", arguments: { command: "id", toString: "x" } }), "")).toThrow("does not allow");
     expect(() => decodeEnvelope(turn, calls(...Array.from({ length: 9 }, () => ({ name: "bash", arguments: { command: "id" } }))), "")).toThrow("1 to 8");
     expect(decodeEnvelope(turn, undefined, "```json\n{\"response\":{\"kind\":\"message\",\"content\":\"done\"}}\n```")).toEqual({ content: "done", toolCalls: [] });
     expect(() => decodeEnvelope(turn, undefined, "I ran curl myself.")).toThrow("not JSON");
@@ -181,7 +190,7 @@ describe("Grok Build pentest bridge: server", () => {
       request.onStdoutLine?.(stdout);
       return { stdout, stderr: "", exitCode: 0 };
     };
-    const bridge = await startPentestBridge({ key: KEY, model: "grok-4.7", runner: slow, prepare, concurrency: 2 });
+    const bridge = await startPentestBridge({ key: KEY, model: "grok-4.7", runner: slow, prepare, platform: "darwin", concurrency: 2 });
     try {
       const answers = await Promise.all(Array.from({ length: 5 }, () => post(bridge, chat())));
       expect(answers.every(answer => answer.status === 200)).toBe(true);
@@ -189,8 +198,104 @@ describe("Grok Build pentest bridge: server", () => {
     } finally { await bridge.close(); }
   });
 
+  const VIOLATION = JSON.stringify({ type: "violation", kind: "tool_call" });
+  const start = (run: CliRunner, violations: number[]) => startPentestBridge({ key: KEY, model: "grok-4.7", runner: run, prepare, platform: "darwin", onViolation: () => { violations.push(1); } });
+
+  test("keeps a violation that arrives as the engine drops its request", async () => {
+    const violations: number[] = [];
+    let calls = 0;
+    // runCli keeps reading lines after a cancel: the violation arrives once the request is already gone.
+    const dropped: CliRunner = async request => {
+      calls += 1;
+      await new Promise(resolve => request.signal.aborted ? resolve(undefined) : request.signal.addEventListener("abort", resolve, { once: true }));
+      try { request.onStdoutLine?.(VIOLATION); } catch { /* runCli keeps the first failure */ }
+      throw new Error("Subscription CLI request cancelled.");
+    };
+    const bridge = await start(dropped, violations);
+    try {
+      const engine = new AbortController();
+      const pending = fetch(`${bridge.baseUrl}/chat/completions`, { method: "POST", signal: engine.signal, headers: { authorization: `Bearer ${bridge.token}` }, body: JSON.stringify(chat()) }).catch(() => undefined);
+      while (calls === 0) await Bun.sleep(5);
+      engine.abort();
+      await pending;
+      for (let attempt = 0; attempt < 100 && !violations.length; attempt++) await Bun.sleep(5);
+      expect(violations).toEqual([1]);
+      const next = await post(bridge, chat());
+      expect(next.status).toBe(403);
+      expect(calls).toBe(1);
+    } finally { await bridge.close(); }
+  });
+
+  test("locks out as soon as the violation is read, before the sidecar exits", async () => {
+    const violations: number[] = [];
+    let calls = 0, exited = false;
+    // A sidecar that ignores SIGTERM: it exits a second after printing the violation.
+    const stubborn: CliRunner = async request => {
+      calls += 1;
+      try { request.onStdoutLine?.(VIOLATION); } catch { /* runCli keeps the first failure */ }
+      await Bun.sleep(1000);
+      exited = true;
+      throw new Error("Grok Build attempted a native tool action.");
+    };
+    const bridge = await start(stubborn, violations);
+    try {
+      const first = post(bridge, chat());
+      while (calls === 0) await Bun.sleep(5);
+      expect(violations).toEqual([1]);
+      const second = await post(bridge, chat());
+      expect(second.status).toBe(403);
+      expect(exited).toBe(false);
+      expect(calls).toBe(1);
+      expect((await first).status).toBe(403);
+    } finally { await bridge.close(); }
+  });
+
+  test("treats a sidecar line it cannot read as a violation", async () => {
+    await withBridge(["this is not a sidecar event"], async (bridge, requests, violations) => {
+      const { status, text } = await post(bridge, chat());
+      expect(status).toBe(403);
+      expect(JSON.parse(text).error.code).toBe("native_tool");
+      expect(violations).toEqual([1]);
+      expect((await post(bridge, chat())).status).toBe(403);
+      expect(requests).toHaveLength(1);
+    });
+  });
+
+  test("reports a runner failure as a failure, not as a missing Node", async () => {
+    const failing = (error: Error): CliRunner => async () => { throw error; };
+    for (const [error, status] of [[new Error("boom"), 502], [new Error("node could not start. Install the official CLI and make it available on PATH."), 503]] as const) {
+      const bridge = await start(failing(error), []);
+      try { expect((await post(bridge, chat())).status).toBe(status); } finally { await bridge.close(); }
+    }
+  });
+
+  test("listens only on loopback, and not on native Linux yet", async () => {
+    for (const host of ["0.0.0.0", "::", "192.168.1.20", "example.com"]) {
+      await expect(startPentestBridge({ key: KEY, model: "grok-4.7", host, platform: "darwin" })).rejects.toThrow("loopback");
+    }
+    await expect(startPentestBridge({ key: KEY, model: "grok-4.7", platform: "linux" })).rejects.toThrow("not supported on Linux yet");
+    const local = await startPentestBridge({ key: KEY, model: "grok-4.7", host: "localhost", platform: "win32" });
+    await local.close();
+  });
+
+  test("answers only to this machine's names", async () => {
+    await withBridge([result({ response: { kind: "message", content: "ok" } })], async bridge => {
+      const port = Number(new URL(bridge.baseUrl).port);
+      const raw = (host: string) => new Promise<number>((resolve, reject) => {
+        const body = JSON.stringify(chat());
+        const sent = request({ host: "127.0.0.1", port, path: "/v1/chat/completions", method: "POST", headers: { host, authorization: `Bearer ${bridge.token}`, "content-type": "application/json", "content-length": Buffer.byteLength(body) } }, response => { response.resume(); resolve(response.statusCode ?? 0); });
+        sent.on("error", reject);
+        sent.end(body);
+      });
+      expect(await raw("attacker.example:80")).toBe(403);
+      expect(await raw(`attacker.example:${port}`)).toBe(403);
+      expect(await raw("127.0.0.1:1")).toBe(403);
+      expect(await raw(`host.docker.internal:${port}`)).toBe(200);
+    });
+  });
+
   test("its token means nothing once the run ends", async () => {
-    const open = grokBuildPentestBridge(KEY, "grok-4.7", undefined, { runner: runner([]), prepare });
+    const open = grokBuildPentestBridge(KEY, "grok-4.7", undefined, { runner: runner([]), prepare, platform: "darwin" });
     const bridge = await open({ onViolation() {} });
     await bridge.close();
     await expect(fetch(`${bridge.baseUrl}/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${bridge.token}` }, body: "{}" })).rejects.toThrow();
