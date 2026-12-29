@@ -6,6 +6,7 @@ import { MORPH_BASE_URL, isCustomRef, type CustomEndpoint, type ProviderId, type
 import { endpointRequest } from "./chat-completions";
 import { runCli, subscriptionEnvironment, type CliRunner } from "./cli-process";
 import { MAX_LIST_BYTES, readJsonLimited } from "./bounded-json";
+import { listGrokBuildModels } from "./grok-build/client";
 
 /** The provider refused the API key (HTTP 401). The message never echoes the response. */
 export class KeyRejectedError extends Error {}
@@ -20,10 +21,14 @@ export interface ModelListOptions {
   claudeConfigDir?: string;
   /** The custom endpoint, for listing its models. */
   endpoint?: CustomEndpoint;
+  /** Installs the Grok Build runtime when needed and returns its sidecar's path. */
+  prepareGrokBuild?: (signal: AbortSignal) => Promise<string>;
 }
 
 /** Models a provider offers this machine, newest or recommended first. Never echoes provider error bodies. */
 export async function listProviderModels(provider: ProviderRef, options: ModelListOptions = {}): Promise<ProviderModel[]> {
+  // The first Grok Build listing also installs its runtime, which takes longer than a model list; it keeps its own deadlines.
+  if (provider === "grok-build") return listGrokBuildModels(options.key, { runner: options.runner, prepare: options.prepareGrokBuild, signal: options.signal });
   const signal = AbortSignal.any([options.signal ?? new AbortController().signal, AbortSignal.timeout(20_000)]);
   const request = options.request ?? fetch;
   if (isCustomRef(provider)) return customModels(options.endpoint, options.key, request, signal);

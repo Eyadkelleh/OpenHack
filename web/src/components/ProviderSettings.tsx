@@ -24,7 +24,7 @@ import { PROVIDER_PRESETS, normalizeUrl, presetForUrl, type ProviderPreset } fro
 export type ModelLists = Partial<Record<ProviderRef, { models?: ProviderModel[]; error?: string }>>;
 
 /** The fixed providers, in display order. Custom endpoints follow, one row each. */
-const BASE_ORDER: ProviderRef[] = ["claude-code", "codex", "anthropic", "openai", "morph"];
+const BASE_ORDER: ProviderRef[] = ["claude-code", "codex", "anthropic", "openai", "morph", "grok-build"];
 
 /** The model a provider runs: its saved model, else the first model it lists. */
 export function providerModel(settings: SettingsView, lists: ModelLists, ref: ProviderRef): string | undefined {
@@ -39,6 +39,7 @@ function setupHint(ref: ProviderRef, detail?: string): string {
   if (ref === "openai" || ref === "anthropic" || ref === "morph") return `Add your ${baseLabel(ref).replace(" API", "")} API key to use it.`;
   if (ref === "codex") return detail ?? "Install Codex and run codex login.";
   if (ref === "claude-code") return detail ?? "Install Claude Code and sign in with claude.";
+  if (ref === "grok-build") return "Add your Cursor API key and install Node 22.13 or later to use it.";
   return detail ?? "Add the endpoint's API key to use it.";
 }
 

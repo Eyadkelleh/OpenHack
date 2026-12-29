@@ -161,6 +161,11 @@ export function parseAnswer<T>(provider: "codex" | "claude", output: string, tas
   }
   if (!completed) throw new Error("Subscription CLI ended without completing its response.");
   onUsage?.(input, tokens, cached);
+  return {envelope: parseEnvelope(structured, text, taskSchema, toolSet), input, output: tokens, cached};
+}
+
+/** The envelope in a structured value, else in the reply text, checked against the task schema. */
+export function parseEnvelope<T>(structured: unknown, text: string | undefined, taskSchema: z.ZodType<T>, toolSet: ToolSet = scanToolSet): Envelope<T> {
   const invalid = "Subscription CLI returned invalid scanner output; this pass is incomplete.";
   let value: unknown;
   try { value = structured ?? JSON.parse(text ?? ""); }
@@ -168,10 +173,9 @@ export function parseAnswer<T>(provider: "codex" | "claude", output: string, tas
   const checked = createEnvelopeSchema(taskSchema, toolSet).safeParse(value);
   if (!checked.success) throw new Error(`${invalid} ${validationIssues(checked.error.issues, taskSchema, toolSet)}`);
   const response = checked.data.response;
-  const envelope: Envelope<T> = response.kind === "tools"
+  return response.kind === "tools"
     ? {toolCalls: response.toolCalls, result: null}
     : {toolCalls: [], result: response.result};
-  return {envelope, input, output: tokens, cached};
 }
 
 /** Only schema-owned field names, indices, and Zod codes; never expected/received values or messages. */

@@ -83,6 +83,7 @@ The dashboard runs in the background. Closing the browser leaves it running; run
 | Custom endpoint | Any other OpenAI-compatible API (Chat Completions or Responses), with a bearer key, a key in another header, or no key | Wherever the endpoint bills |
 | Codex | Official Codex CLI login | ChatGPT plan limits or API billing, depending on the login |
 | Claude Code | Official Claude Code CLI login | Your Claude plan's usage limits |
+| Grok Build | Cursor API key, with Node 22.13 or later installed | Your Cursor account |
 
 Connect a provider in **Settings** or use environment variables for API access:
 
@@ -95,11 +96,16 @@ openhack scan /path/to/project --anthropic
 
 export MORPH_API_KEY='your-api-key'
 openhack scan /path/to/project --provider morph
+
+export GROK_BUILD_API_KEY='your-cursor-api-key'   # or CURSOR_API_KEY
+openhack scan /path/to/project --grok-build
 ```
 
 A custom endpoint is set up in **Settings · Provider**: its name, base URL (usually ending in `/v1`), API (Chat Completions for most gateways and model servers, Responses for OpenAI and Azure OpenAI), and how it takes its key. It works with gateways such as OpenRouter or LiteLLM and with model servers on your machine such as vLLM, Ollama or LM Studio. When the endpoint cannot list its models, type the model ID in Settings; scans and the assistant refuse to use an endpoint that has no model and say so. Scans need a model that supports tool calling.
 
-Source scans work with every provider above. Pentests need OpenAI, Morph, or an OpenAI-compatible endpoint (hosted or custom); a Codex or Claude Code subscription cannot run a pentest yet.
+Source scans work with every provider above. Pentests need OpenAI, Morph, or an OpenAI-compatible endpoint (hosted or custom); a Codex or Claude Code subscription cannot run a pentest yet, and neither can Grok Build.
+
+Grok Build runs Grok, Claude, GPT and Cursor's other models through Cursor's agent SDK (`@cursor/sdk`). On first use OpenHack downloads the pinned SDK release from npm, checks each file against its published SHA-512, and installs it under the data folder in `runtimes/`. Each scan turn then runs in a separate Node process with no built-in tools, no MCP servers, no Cursor settings and an empty file system, so the model can only answer; OpenHack runs the source tools it asks for, as it does for Codex and Claude Code. The prompts, which carry source excerpts, and the key go to Cursor. The key is handed to that process on standard input, never in its arguments or environment, and the SDK's transcripts land in a temporary home that is deleted after each turn. Error messages from Cursor are reduced to their kind before OpenHack shows them.
 
 For existing subscriptions:
 

@@ -125,7 +125,7 @@ export class LocalWorkspace {
   }
   /** The saved key slot for a provider ref: the ref itself for the API providers, custom:<id> for endpoints. */
   private keyForRef(ref: ProviderRef, credentials: ApiCredentials): string | undefined {
-    if (ref === "openai" || ref === "anthropic" || ref === "morph") return credentials[ref];
+    if (ref === "openai" || ref === "anthropic" || ref === "morph" || ref === "grok-build") return credentials[ref];
     if (isCustomRef(ref)) return credentials[customKeyName(customRefId(ref))];
     return undefined;
   }
@@ -312,7 +312,7 @@ export class LocalWorkspace {
   private async settingsView(settings: Settings): Promise<SettingsView> {
     const credentials = await readCredentials(this.home);
     const effective = effectiveCredentials(credentials);
-    const apiKeyConfigured = (settings.provider === "openai" || settings.provider === "anthropic" || settings.provider === "morph") && !!effective[settings.provider];
+    const apiKeyConfigured = (settings.provider === "openai" || settings.provider === "anthropic" || settings.provider === "morph" || settings.provider === "grok-build") && !!effective[settings.provider];
     return {...settings, home: this.home, apiKeyConfigured, providers: await providerStatuses(false, credentials, settings.customEndpoints ?? [])};
   }
   /**
@@ -441,11 +441,11 @@ export class LocalWorkspace {
     });
   }
   /**
-   * The ceilings a scan runs under: Codex and Claude Code run a program per agent, so they
-   * get at most 8 at once; the spend limit applies where the model's prices are known.
+   * The ceilings a scan runs under: Codex, Claude Code and Grok Build run a program per agent,
+   * so they get at most 8 at once; the spend limit applies where the model's prices are known.
    */
   private async scanLimits(settings: Settings): Promise<ScanLimits> {
-    const cli = settings.provider === "codex" || settings.provider === "claude-code";
+    const cli = settings.provider === "codex" || settings.provider === "claude-code" || settings.provider === "grok-build";
     let prices: ScanLimits["prices"];
     if (settings.provider === "morph") prices = await morphCatalog().then(catalog => morphPrices(catalog, settings.model)).catch(() => undefined);
     else if (!cli) prices = await this.pentests.priceFor(settings.model);

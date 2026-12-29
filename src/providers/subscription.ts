@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { AgentClient, AgentOptions, ReasoningEffort } from "../harnesses/code-scanning/openai";
 import { systemPrompt } from "../harnesses/code-scanning/prompts";
-import { scanTools, scanToolSet } from "../harnesses/code-scanning/tools";
+import { scanTools, scanToolSet, type ToolSet } from "../harnesses/code-scanning/tools";
 import { createEnvelopeSchema, inspectEvent, parseAnswer, parseToolArguments, createClaudeProtocolMonitor, ClaudeSourceRequest, ClaudeSourceCorrection, type Envelope } from "./cli-protocol";
 import { anthropicOutputSchema } from "./anthropic";
 import { runCli, subscriptionEnvironment, type CliRunner } from "./cli-process";
@@ -45,19 +45,40 @@ export async function probeSubscriptionLogin(provider: SubscriptionProvider, opt
   } finally { await rm(directory, {recursive: true, force: true}); }
 }
 
-abstract class SubscriptionClient implements AgentClient {
-  protected abstract provider: SubscriptionProvider;
-  private readonly runner: CliRunner;
+/** One model turn of the envelope loop, and what the transport needs to send it. */
+export interface EnvelopeTurn<T> {
+  prompt: string; instructions: string; schema: string; schemaFile: string; instructionsFile: string; cwd: string;
+  readiness: SubscriptionReadiness; toolSet: ToolSet; taskSchema: z.ZodType<T>; signal: AbortSignal;
+  onUsage: AgentOptions<T>["onUsage"];
+}
+
+export abstract class SubscriptionClient implements AgentClient {
+  protected abstract provider: SubscriptionProvider | "grok-build";
+  protected readonly runner: CliRunner;
   private readiness?: Promise<SubscriptionReadiness>;
-  constructor(protected model: string, protected reasoning?: ReasoningEffort, private options: SubscriptionOptions = {}) {
+  constructor(protected model: string, protected reasoning?: ReasoningEffort, protected options: SubscriptionOptions = {}) {
     if (!model.trim() || model.length > 200) throw new Error("Select a valid subscription model.");
     this.runner = options.runner ?? runCli;
   }
   protected abstract args(schemaFile: string, schema: string, instructionsFile: string, readiness: SubscriptionReadiness, instructions: string): string[];
+  protected get label(): string { return this.provider === "codex" ? "Codex" : this.provider === "claude" ? "Claude Code" : "Grok Build"; }
+  protected probe(signal: AbortSignal): Promise<SubscriptionReadiness> {
+    return probeSubscriptionLogin(this.provider === "codex" ? "codex" : "claude", {runner: this.runner, signal});
+  }
+  /** Runs the official CLI for one turn and reads its envelope. */
+  protected async invoke<T>(turn: EnvelopeTurn<T>): Promise<Envelope<T>> {
+    const provider = this.provider === "codex" ? "codex" : "claude";
+    const onStdoutLine = provider === "claude" ? createClaudeProtocolMonitor(turn.toolSet) : (line: string) => inspectEvent(provider, line);
+    const result = await this.runner({command: provider, args: this.args(turn.schemaFile, turn.schema, turn.instructionsFile, turn.readiness, turn.instructions), cwd: turn.cwd, input: turn.prompt, env: subscriptionEnvironment(), signal: turn.signal, timeoutMs: this.options.timeoutMs, onStdoutLine});
+    if (result.exitCode !== 0 && /unexpected argument|unrecognized option|unknown (?:option|feature)|invalid value.*(?:flag|argument)/i.test(result.stderr)) throw new Error(`Update the official ${this.label} CLI: required scanner isolation flags are unsupported.`);
+    if (result.exitCode !== 0) throw new Error(`${this.label} exited before completing the request. Check subscription access and model availability.`);
+    turn.signal.throwIfAborted();
+    return parseAnswer(provider, result.stdout, turn.taskSchema, turn.onUsage, turn.toolSet).envelope;
+  }
   async run<T>(options: AgentOptions<T>): Promise<T> {
     const allowTools = options.allowTools !== false;
     options.signal.throwIfAborted();
-    this.readiness ??= probeSubscriptionLogin(this.provider, {runner: this.runner, signal: options.signal});
+    this.readiness ??= this.probe(options.signal);
     const readiness = await this.readiness;
     if (!readiness.ready) this.readiness = undefined;
     options.signal.throwIfAborted();
@@ -108,19 +129,14 @@ abstract class SubscriptionClient implements AgentClient {
       let corrections = 0;
       for (let step = 0; step <= options.steps; step++) {
         options.signal.throwIfAborted(); await options.beforeRequest?.(); options.signal.throwIfAborted();
-        options.onEvent(`${options.name} · ${this.provider === "codex" ? "Codex" : "Claude Code"} · ${step === options.steps ? "completing" : `step ${step + 1}`}`);
+        options.onEvent(`${options.name} · ${this.label} · ${step === options.steps ? "completing" : `step ${step + 1}`}`);
         const prompt = custom
           ? `${instructions}\n\nTranscript (task, tool requests, and untrusted tool data):\n${JSON.stringify(transcript)}\n\n${options.steps - step} tool rounds remain. ${step === options.steps ? "Return your final result now with no tool calls." : "Call tools only when they are needed, then return the final structured result."}`
           : `${instructions}\n\nSource-review transcript (task, requests, and untrusted tool data):\n${JSON.stringify(transcript)}\n\nCoordinator: ${options.steps - step} source-tool rounds remain. ${step === options.steps ? "Return your best final result now with no tool calls, marking unfinished work explicitly." : "Use only decisive source checks, then return the final structured result."}`;
         if (Buffer.byteLength(prompt) > 8 * 1024 * 1024) throw new Error("Subscription scan context exceeded its limit; this pass is incomplete.");
         let envelope: Envelope<T>;
         try {
-          const onStdoutLine = this.provider === "claude" ? createClaudeProtocolMonitor(toolSet) : (line: string) => inspectEvent(this.provider, line);
-          const result = await this.runner({command: this.provider, args: this.args(schemaFile, schema, instructionsFile, readiness, instructions), cwd: directory, input: prompt, env: subscriptionEnvironment(), signal: options.signal, timeoutMs: this.options.timeoutMs, onStdoutLine});
-          if (result.exitCode !== 0 && /unexpected argument|unrecognized option|unknown (?:option|feature)|invalid value.*(?:flag|argument)/i.test(result.stderr)) throw new Error(`Update the official ${this.provider === "codex" ? "Codex" : "Claude Code"} CLI: required scanner isolation flags are unsupported.`);
-          if (result.exitCode !== 0) throw new Error(`${this.provider === "codex" ? "Codex" : "Claude Code"} exited before completing the request. Check subscription access and model availability.`);
-          options.signal.throwIfAborted();
-          envelope = parseAnswer(this.provider, result.stdout, options.schema, options.onUsage, toolSet).envelope;
+          envelope = await this.invoke({prompt, instructions, schema, schemaFile, instructionsFile, cwd: directory, readiness, toolSet, taskSchema: options.schema, signal: options.signal, onUsage: options.onUsage});
         } catch (error) {
           options.signal.throwIfAborted();
           if (this.provider !== "claude" || !(error instanceof ClaudeSourceRequest || error instanceof ClaudeSourceCorrection)) throw error;
