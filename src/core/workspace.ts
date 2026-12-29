@@ -4,7 +4,7 @@ import { z } from "zod";
 import { reasoningEfforts, type AgentClient } from "../harnesses/code-scanning/openai";
 import { createClient, defaultModel, providerStatuses, requireProvider } from "../providers";
 import { KeyRejectedError, checkEndpointKey, listProviderModels, morphCatalog, morphPrices } from "../providers/models";
-import { LEGACY_CUSTOM_ID, MORPH_BASE_URL, customEndpointSchema, customKeyName, providerLabel, customRef, customRefId, isCustomRef } from "../shared/providers";
+import { LEGACY_CUSTOM_ID, MORPH_BASE_URL, PENTEST_PROVIDERS, PENTEST_PROVIDERS_TEXT, customEndpointSchema, customKeyName, providerLabel, customRef, customRefId, isCustomRef } from "../shared/providers";
 import type { CustomEndpoint, ProviderModel, ProviderRef } from "../shared/providers";
 import { initializeExecution, newReport, scan, ScanControl, type ScanLimits } from "../harnesses/code-scanning/scanner";
 
@@ -16,6 +16,7 @@ import { settingsSchema, settingsPatchSchema, startScanSchema, triagePatchSchema
 import { readCredentials, effectiveCredentials, saveCredential, removeCredential as deleteSavedCredential, type ApiCredentials, type CredentialProvider } from "./credentials";
 import { LocalChats } from "./chats";
 import { LocalPentests, type PentestModel, type PentestsOptions } from "../harnesses/pentest/pentests";
+import { grokBuildPentestModel } from "../providers/grok-build/bridge";
 import { OpenHackAccount, type AccountOptions } from "./account";
 
 /** Sign-in with OpenHack and its pentest mailbox stay hidden until OPENHACK_ACCOUNT=1: the hosted side is not live yet. */
@@ -38,6 +39,8 @@ export interface WorkspaceOptions {
   pentests?: Partial<Omit<PentestsOptions, "home">>;
   /** Overrides for the OpenHack account (tests use a fake app). Giving them turns the account on. */
   account?: Omit<AccountOptions, "home">;
+  /** The system OpenHack runs on (tests): Grok Build pentests are refused on native Linux. */
+  platform?: NodeJS.Platform;
 }
 interface ActiveScan { report: Report; abort: AbortController; control: ScanControl; done: Promise<Report> }
 
@@ -49,6 +52,7 @@ export class LocalWorkspace {
   private readonly checkProvider: boolean;
   private readonly modelLister: typeof listProviderModels;
   private readonly checkEndpointKey?: typeof checkEndpointKey;
+  private readonly platform?: NodeJS.Platform;
   private operations: Promise<unknown> = Promise.resolve();
   private closing = false;
 
@@ -63,6 +67,7 @@ export class LocalWorkspace {
 
   constructor(options: WorkspaceOptions = {}) {
     this.home = dataHome(options.home);
+    this.platform = options.platform;
     this.clientFactory = options.clientFactory ?? createClient;
     this.checkProvider = !options.clientFactory;
     this.modelLister = options.listModels ?? listProviderModels;
@@ -162,22 +167,22 @@ export class LocalWorkspace {
     const endpoints = settings.customEndpoints ?? [];
     const statuses = await providerStatuses(false, saved, endpoints);
     const ready = (ref: ProviderRef) => !!statuses.find(status => status.id === ref)?.ready;
-    // Providers that can run pentests: OpenAI, Morph, and every custom endpoint.
-    const canPentest = (ref: ProviderRef) => ref === "openai" || ref === "morph" || isCustomRef(ref);
-    const candidates: ProviderRef[] = ["openai", "morph", ...endpoints.map(e => customRef(e.id))];
+    // Providers that can run pentests: those marked for it in providerDefinitions, and every custom endpoint.
+    const canPentest = (ref: ProviderRef) => (PENTEST_PROVIDERS as readonly string[]).includes(ref) || isCustomRef(ref);
+    const candidates: ProviderRef[] = [...PENTEST_PROVIDERS, ...endpoints.map(e => customRef(e.id))];
     let provider: ProviderRef | undefined;
     let model: string | undefined;
     if (choice) {
       // A pentest's own model: used as chosen, never swapped for another behind the user's back.
       const ref = choice.provider as ProviderRef;
-      const name = isCustomRef(ref) ? endpoints.find(e => e.id === customRefId(ref))?.name : ref === "openai" ? "OpenAI" : ref === "morph" ? "Morph" : choice.provider;
+      const name = isCustomRef(ref) ? endpoints.find(e => e.id === customRefId(ref))?.name : ref === "openai" ? "OpenAI" : ref === "morph" ? "Morph" : ref === "grok-build" ? "Grok Build" : choice.provider;
       if (!canPentest(ref) || !candidates.includes(ref)) return {ok: false, detail: `This pentest runs on ${name ?? "a provider"}, which is no longer set up. Set it up again in Settings, or start a new pentest with another model.`};
       if (!ready(ref)) return {ok: false, detail: `This pentest runs on ${name}, which is not connected. Connect it in Settings.`};
       provider = ref;
       model = choice.name;
     } else {
       provider = canPentest(settings.provider) && ready(settings.provider) ? settings.provider : candidates.find(ready);
-      if (!provider) return {ok: false, detail: "Pentests run on OpenAI, Morph or a custom OpenAI-compatible endpoint. Connect one in Settings."};
+      if (!provider) return {ok: false, detail: `Pentests run on ${PENTEST_PROVIDERS_TEXT}. Connect one in Settings.`};
       model = settings.models?.[provider] ?? (provider === settings.provider ? settings.model : undefined) ?? await this.defaultModelFor(provider, settings);
     }
     if (!model) return {ok: false, detail: "Choose a model for the endpoint in Settings."};
@@ -187,6 +192,11 @@ export class LocalWorkspace {
       const program = process.env.OPENHACK_OPENAI_CYBER_PROGRAM?.trim();
       const accessProgram = program && /^[a-z_]{1,40}$/.test(program) ? program : undefined;
       return {ok: true, label: "the OpenAI API", ref: provider, model, api: "responses", key: credentials.openai!, reasoningEffort: "high", ...(accessProgram ? {accessProgram} : {})};
+    }
+    if (provider === "grok-build") {
+      // Reasoning effort belongs to the scan provider's model; it applies only when that is this one.
+      const reasoning = settings.provider === "grok-build" && model === settings.model ? settings.reasoning : undefined;
+      return grokBuildPentestModel(credentials["grok-build"] ?? "", model, reasoning, this.platform ? {platform: this.platform} : {});
     }
     if (provider === "morph") {
       // Morph publishes its prices, so the spend limit applies to every Morph model.

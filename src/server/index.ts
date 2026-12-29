@@ -63,6 +63,8 @@ class HttpError extends Error {
 const resumeSchema = z.object({ steps: z.number().int().min(1).max(30).optional() }).strict();
 const credentialSchema = z.object({ key: z.string().trim().min(1).max(8192).regex(/^[^\s\u0000-\u001f\u007f]+$/) }).strict();
 const emptyBodySchema = z.object({}).strict();
+/** Starting or resuming a pentest: the provider whose notice the consent dialog showed, if it showed one. */
+const runConsentSchema = z.object({ acknowledged: z.string().max(200).optional() }).strict();
 
 async function body(request: Request): Promise<unknown> {
   const error = mutationRequestError(request);
@@ -296,13 +298,15 @@ export function startDashboard(options: DashboardOptions): Bun.Server<void> {
             const id = runMatch[1]!, runId = runMatch[2], action = runMatch[3];
             if (!runId && method === "GET") return json({ runs: await pentests.runs(id) });
             if (!runId && method === "POST") {
-              if (!emptyBodySchema.safeParse(await body(request)).success) throw new HttpError(400, "Starting a pentest expects an empty JSON object.");
-              return json({ run: await pentests.startRun(id) }, 202);
+              const consent = runConsentSchema.safeParse(await body(request));
+              if (!consent.success) throw new HttpError(400, "Starting a pentest expects a JSON object, with acknowledged naming the provider whose notice was confirmed.");
+              return json({ run: await pentests.startRun(id, consent.data) }, 202);
             }
             if (runId && !action && method === "GET") return json({ run: await pentests.getRun(id, runId) });
             if (runId && action === "resume" && method === "POST") {
-              if (!emptyBodySchema.safeParse(await body(request)).success) throw new HttpError(400, "Resuming a pentest expects an empty JSON object.");
-              return json({ run: await pentests.resumeRun(id, runId) }, 202);
+              const consent = runConsentSchema.safeParse(await body(request));
+              if (!consent.success) throw new HttpError(400, "Resuming a pentest expects a JSON object, with acknowledged naming the provider whose notice was confirmed.");
+              return json({ run: await pentests.resumeRun(id, runId, consent.data) }, 202);
             }
             if (runId && action === "cancel" && method === "POST") {
               if (!emptyBodySchema.safeParse(await body(request)).success) throw new HttpError(400, "Stopping a pentest expects an empty JSON object.");

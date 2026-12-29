@@ -6,7 +6,7 @@ import type { Report } from "../harnesses/code-scanning/types";
 import type { LocalPentests } from "../harnesses/pentest/pentests";
 import { listDirectories } from "../server/directories";
 import type { FindingRecord, Settings, SettingsView, StartScanInput, TriagePatch, settingsPatchSchema } from "../shared/contracts";
-import { engagementInputSchema, scopeError, type EngagementInput, type EngagementPatch, type PentestFindingRecord } from "../shared/pentest";
+import { DEFAULT_MODEL_LIMITS, engagementInputSchema, pentestNotice, runProvider, scopeError, type EngagementInput, type EngagementPatch, type ModelLimits, type PentestFindingRecord } from "../shared/pentest";
 import { isCustomRef, providerIds, providerLabel, type ProviderModel, type ProviderRef, type ProviderStatus } from "../shared/providers";
 
 /**
@@ -350,6 +350,16 @@ export async function runChatTool(actions: ChatActions, name: string, args: Reco
 /** A validated risky action, shown on a Run / Cancel card until the person decides. */
 export interface PreparedAction { tool: string; title: string; detail: string[]; payload: Record<string, unknown> }
 
+/**
+ * The conditions a card shows for a run on a provider with a notice (Grok Build), and what the card
+ * acknowledges: the run starts only if it still uses that provider, or one without a notice.
+ */
+function noticeLines(provider: string | undefined, limits: ModelLimits): { lines: string[]; acknowledged?: string } {
+  const notice = pentestNotice(provider);
+  if (!notice) return { lines: [] };
+  return { lines: [...notice, `Model limits: ${limits.calls.toLocaleString("en-US")} model calls and ${limits.tokens.toLocaleString("en-US")} tokens per run.`], acknowledged: provider };
+}
+
 /** Limits the model left at 0 come from the Settings defaults for new pentests, then the engine's. */
 function engagementFromArgs(a: Record<string, unknown>, d: Settings["pentestDefaults"] = {}): EngagementInput {
   const scope = splitScope(String(a.scope));
@@ -373,14 +383,17 @@ export async function prepareAction(actions: ChatActions, name: string, args: Re
   if (scope) throw pentestsOutside(scope);
   if (name === "create_pentest") {
     const input = engagementFromArgs(a, (await actions.getSettings().catch(() => undefined))?.pentestDefaults);
+    // A new pentest runs on the default pentest model.
+    const notice = a.start_run ? noticeLines(runProvider({ model: null }, await actions.pentests.setup()), DEFAULT_MODEL_LIMITS) : { lines: [] };
     return {
       tool: name, title: a.start_run ? `Create and start a pentest of ${input.targetUrl}` : `Create a pentest of ${input.targetUrl}`,
       detail: [
         `Name: ${input.name}`, `Scope: ${input.scope?.length ? input.scope.join(", ") : "the target's host"}`, `Authorized by: ${input.authorization.authorizedBy}${input.authorization.reference ? ` (${input.authorization.reference})` : ""}`,
         `Budget: ${input.budget?.minutes} min, $${input.budget?.usd} · ${input.rules?.maxRequestsPerSecond} requests/s · ${input.rules?.destructive ? "destructive tests allowed" : "non-destructive"}`,
+        ...notice.lines,
         "By running this you confirm you are permitted to test this target.",
       ],
-      payload: { input, startRun: Boolean(a.start_run) },
+      payload: { input, startRun: Boolean(a.start_run), ...(notice.acknowledged ? { acknowledged: notice.acknowledged } : {}) },
     };
   }
   if (name === "update_pentest") {
@@ -405,25 +418,30 @@ export async function prepareAction(actions: ChatActions, name: string, args: Re
   if (name === "start_pentest_run") {
     const { pentest } = await actions.pentests.get(String(a.pentest_id));
     const setup = await actions.pentests.setup();
+    const notice = noticeLines(runProvider(pentest, setup), pentest.modelLimits);
     return {
       tool: name, title: `Start a pentest run against ${pentest.targetUrl}`,
-      detail: [`Pentest: ${pentest.name}`, `Scope: ${pentest.scope.length ? pentest.scope.join(", ") : "the target's host"}`, `Budget: ${pentest.budget.minutes} min, $${pentest.budget.usd}`, ...(setup.ready ? [] : [`Setup isn't ready yet: ${[setup.docker, setup.sandbox, setup.model].map(part => part.detail).filter(Boolean).join(" ")}`])],
+      detail: [`Pentest: ${pentest.name}`, `Scope: ${pentest.scope.length ? pentest.scope.join(", ") : "the target's host"}`, `Budget: ${pentest.budget.minutes} min, $${pentest.budget.usd}`, ...notice.lines, ...(setup.ready ? [] : [`Setup isn't ready yet: ${[setup.docker, setup.sandbox, setup.model].map(part => part.detail).filter(Boolean).join(" ")}`])],
       // The card approves this exact version of the pentest (target, scope, rules, limits).
-      payload: { id: pentest.id, revision: pentest.updatedAt },
+      payload: { id: pentest.id, revision: pentest.updatedAt, ...(notice.acknowledged ? { acknowledged: notice.acknowledged } : {}) },
     };
   }
   if (name === "resume_pentest_run") {
     const { pentest } = await actions.pentests.get(String(a.pentest_id));
     const run = await actions.pentests.getRun(pentest.id, String(a.run_id));
     if (run.state !== "cancelled" && !run.paused) throw new Error("Only a run that was stopped, or paused at a limit, can be resumed. Start a new run instead.");
+    const notice = noticeLines(runProvider(pentest, await actions.pentests.setup()), pentest.modelLimits);
     return {
       tool: name, title: `Resume the pentest run against ${pentest.targetUrl}`,
-      detail: [`Pentest: ${pentest.name}`, run.paused ? `Paused at its ${run.paused} limit.` : "Stopped by hand.", `Continues the same run with a fresh ${pentest.budget.minutes} min and $${pentest.budget.usd}.`],
-      payload: { id: pentest.id, runId: run.id, revision: pentest.updatedAt },
+      detail: [`Pentest: ${pentest.name}`, run.paused ? `Paused at its ${run.paused} limit.` : "Stopped by hand.", `Continues the same run with a fresh ${pentest.budget.minutes} min and $${pentest.budget.usd}.`, ...notice.lines],
+      payload: { id: pentest.id, runId: run.id, revision: pentest.updatedAt, ...(notice.acknowledged ? { acknowledged: notice.acknowledged } : {}) },
     };
   }
   throw new Error(`${name} does not need confirmation.`);
 }
+
+/** The provider whose notice the approved card showed; a run on another provider with a notice is refused. */
+const consentOf = (payload: Record<string, unknown>) => (typeof payload.acknowledged === "string" ? { acknowledged: payload.acknowledged } : {});
 
 const changedSinceCard = (name: string) => new Error(`${name} was changed after this card was shown. Ask again for a new card with its current target and scope.`);
 
@@ -434,7 +452,7 @@ export async function performAction(actions: ChatActions, action: { tool: string
     const pentest = await actions.pentests.create(p.input as EngagementInput);
     if (!p.startRun) return { result: `Created pentest ${pentest.name}.`, link: pentestLink(pentest.id) };
     try {
-      const run = await actions.pentests.startRun(pentest.id);
+      const run = await actions.pentests.startRun(pentest.id, consentOf(p));
       return { result: `Created pentest ${pentest.name} and started a run.`, link: pentestLink(pentest.id, "runs", run.id) };
     } catch (error) {
       return { result: `Created pentest ${pentest.name}, but the run didn't start: ${error instanceof Error ? error.message : "unknown error"}`, link: pentestLink(pentest.id) };
@@ -456,13 +474,13 @@ export async function performAction(actions: ChatActions, action: { tool: string
   if (action.tool === "start_pentest_run") {
     const { pentest } = await actions.pentests.get(String(p.id));
     if (p.revision !== undefined && pentest.updatedAt !== p.revision) throw changedSinceCard(pentest.name);
-    const run = await actions.pentests.startRun(String(p.id));
+    const run = await actions.pentests.startRun(String(p.id), consentOf(p));
     return { result: "Started the pentest run.", link: pentestLink(String(p.id), "runs", run.id) };
   }
   if (action.tool === "resume_pentest_run") {
     const { pentest } = await actions.pentests.get(String(p.id));
     if (p.revision !== undefined && pentest.updatedAt !== p.revision) throw changedSinceCard(pentest.name);
-    const run = await actions.pentests.resumeRun(String(p.id), String(p.runId));
+    const run = await actions.pentests.resumeRun(String(p.id), String(p.runId), consentOf(p));
     return { result: "Resumed the pentest run.", link: pentestLink(String(p.id), "runs", run.id) };
   }
   throw new Error(`Unknown action ${action.tool}.`);

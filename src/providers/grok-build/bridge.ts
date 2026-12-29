@@ -4,6 +4,8 @@ import type { AddressInfo } from "node:net";
 import { z } from "zod";
 import { runCli, type CliRunner } from "../cli-process";
 import { KeyRejectedError } from "../models";
+import type { ModelBridge, PentestModel } from "../../harnesses/pentest/pentests";
+import { MODEL_LIMITS, type ModelLimits } from "../../shared/pentest";
 import { callSidecar, UnsafeSidecarOutput } from "./client";
 import { prepareRuntime } from "./runtime";
 
@@ -30,11 +32,19 @@ export interface BridgeOptions {
   concurrency?: number;
   turnTimeoutMs?: number;
   maxBodyBytes?: number;
+  /**
+   * The run's model calls and tokens. A sidecar turn starts only while both are under their
+   * limit, so calls never pass it and tokens pass it by at most the turns already in flight.
+   */
+  limits: ModelLimits;
   /** Called once if the model tries a native action; the bridge then refuses every request. */
   onViolation?: () => void;
+  /** Called once when a limit is reached; the bridge then refuses every new turn. */
+  onLimit?: (reached: "calls" | "tokens") => void;
 }
 
-export interface BridgeUsage { turns: number; input: number; output: number; cached: number }
+/** Calls are sidecar turns started (corrections and failed turns too); tokens are input, output and cache reads. */
+export interface BridgeUsage { calls: number; tokens: number; input: number; output: number; cached: number }
 
 export interface PentestBridge {
   /** The base URL the engine's OpenAI client uses (it posts to `${baseUrl}/chat/completions`). */
@@ -81,7 +91,7 @@ type ChatRequest = z.infer<typeof requestSchema>;
 type Tool = z.infer<typeof toolSchema>["function"];
 
 export interface ToolCallOut { id: string; type: "function"; function: { name: string; arguments: string } }
-export interface Reply { content: string | null; toolCalls: ToolCallOut[]; usage?: Omit<BridgeUsage, "turns"> }
+export interface Reply { content: string | null; toolCalls: ToolCallOut[]; usage?: { input: number; output: number; cached: number } }
 
 /** What one request asks of the model, and how its answer is checked. */
 export interface Turn {
@@ -271,6 +281,9 @@ function upstreamFailure(error: unknown): Failure {
   return failure(502, "upstream_failed", "Grok Build could not complete this turn.");
 }
 
+/** Docker on Linux reaches the host through its bridge network, which cannot reach loopback. */
+export const LINUX_UNSUPPORTED = "Grok Build pentests are not supported on Linux yet: the pentest container cannot reach OpenHack's loopback address there. Use OpenAI, Morph or a custom endpoint.";
+
 /** Only loopback: the bridge must never be reachable from another machine. */
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
 /** The names the engine (on this machine, or in its container through Docker) reaches the bridge by. */
@@ -299,20 +312,36 @@ async function readBody(req: IncomingMessage, limit: number): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/** What is left of a run's limits: a resumed run gets less than its pentest's limits, never more than their maximum. */
+const runLimits = z.object({
+  calls: z.number().int().min(1).max(MODEL_LIMITS.calls.max),
+  tokens: z.number().int().min(1).max(MODEL_LIMITS.tokens.max),
+}).strict();
+
 /** Starts the bridge for one pentest run. Close it when the run ends: its token then means nothing. */
 export async function startPentestBridge(options: BridgeOptions): Promise<PentestBridge> {
   if (!options.key.trim()) throw new Error("Connect a Grok Build API key in Settings or set GROK_BUILD_API_KEY.");
   const listen = options.host ?? "127.0.0.1";
   if (!LOOPBACK.has(listen)) throw new Error("The Grok Build pentest bridge listens only on this machine's loopback address.");
-  // Docker on Linux reaches the host through its bridge network, which cannot reach loopback.
-  if ((options.platform ?? process.platform) === "linux") throw new Error("Grok Build pentests are not supported on Linux yet: the pentest container cannot reach OpenHack's loopback address there. Use OpenAI, Morph or a custom endpoint.");
+  if ((options.platform ?? process.platform) === "linux") throw new Error(LINUX_UNSUPPORTED);
+  const checked = runLimits.safeParse(options.limits);
+  if (!checked.success) throw new Error("The Grok Build pentest bridge needs limits on model calls and tokens, within their maximum.");
+  const limits = checked.data;
   const token = `ohb_${randomBytes(32).toString("base64url")}`;
   const runner = options.runner ?? runCli;
   const prepare = options.prepare ?? ((signal: AbortSignal) => prepareRuntime({ signal }));
   const slots = new Slots(Math.max(1, options.concurrency ?? 4));
   const lifetime = new AbortController();
-  const usage: BridgeUsage = { turns: 0, input: 0, output: 0, cached: 0 };
+  const usage: BridgeUsage = { calls: 0, tokens: 0, input: 0, output: 0, cached: 0 };
   let stopped: Failure | undefined;
+  // The first limit reached: from then on no new turn starts. Turns already running finish and are counted.
+  const reach = (which: "calls" | "tokens") => {
+    if (stopped) return;
+    stopped = which === "calls"
+      ? failure(403, "limit_reached", `This run reached its limit of ${limits.calls} Grok Build model calls.`)
+      : failure(403, "limit_reached", `This run reached its limit of ${limits.tokens} Grok Build tokens.`);
+    options.onLimit?.(which);
+  };
   // Runs while the unsafe line is read: every turn is aborted and every later request refused from then on.
   const lockout = () => {
     if (stopped === UNSAFE) return;
@@ -329,15 +358,20 @@ export async function startPentestBridge(options: BridgeOptions): Promise<Pentes
       const release = await slots.take(signal);
       let final;
       try {
+        if (!stopped && usage.calls >= limits.calls) reach("calls");
+        if (!stopped && usage.tokens >= limits.tokens) reach("tokens");
         if (stopped) throw stopped;
+        // Counted as it starts, so turns in parallel can't pass the call limit between them.
+        usage.calls += 1;
         final = await callSidecar(
           { action: "run", apiKey: options.key, model: options.model, ...(options.reasoning ? { reasoning: options.reasoning } : {}), prompt: encoded.prompt + correction, outputSchema: encoded.outputSchema },
           { runner, prepare, signal, timeoutMs: options.turnTimeoutMs ?? DEFAULT_TURN_MS, onUnsafe: lockout },
         );
       } finally { release(); }
       if (final.type !== "result") throw failure(502, "upstream_failed", "Grok Build could not complete this turn.");
-      usage.turns += 1;
       for (const field of ["input", "output", "cached"] as const) { usage[field] += final.usage[field]; spent[field] += final.usage[field]; }
+      usage.tokens += final.usage.input + final.usage.output + final.usage.cached;
+      if (usage.tokens >= limits.tokens) reach("tokens");
       if (final.status !== "finished" && !final.errorCode?.startsWith("structured_output")) throw failure(502, "upstream_failed", "Grok Build could not complete this turn.");
       try {
         if (final.status !== "finished") throw new BridgeRequestError("the reply did not match the required JSON shape");
@@ -409,7 +443,28 @@ export async function startPentestBridge(options: BridgeOptions): Promise<Pentes
   };
 }
 
+type RunEvents = { limits: ModelLimits; onViolation(): void; onLimit(reached: "calls" | "tokens"): void };
+
 /** The bridge a Grok Build pentest run starts on the host, for PentestModel.bridge. */
-export function grokBuildPentestBridge(key: string, model: string, reasoning?: string, options: Omit<BridgeOptions, "key" | "model" | "reasoning" | "onViolation"> = {}) {
-  return (events: { onViolation(): void }) => startPentestBridge({ ...options, key, model, ...(reasoning ? { reasoning } : {}), onViolation: () => events.onViolation() });
+export function grokBuildPentestBridge(key: string, model: string, reasoning?: string, options: Omit<BridgeOptions, "key" | "model" | "reasoning" | "limits" | "onViolation" | "onLimit"> = {}) {
+  return async (run: RunEvents): Promise<ModelBridge> => {
+    const bridge = await startPentestBridge({
+      ...options, key, model, ...(reasoning ? { reasoning } : {}), limits: run.limits,
+      onViolation: () => run.onViolation(), onLimit: reached => run.onLimit(reached),
+    });
+    return { baseUrl: bridge.baseUrl, token: bridge.token, usage: () => { const { calls, tokens } = bridge.usage(); return { calls, tokens }; }, close: () => bridge.close() };
+  };
+}
+
+/**
+ * A pentest model on Grok Build. The engine gets no key: the run starts a bridge on this machine,
+ * and the engine reaches it with a run-scoped token. Native Linux is refused before anything starts.
+ */
+export function grokBuildPentestModel(key: string, model: string, reasoning?: string, options: { platform?: NodeJS.Platform; bridge?: Omit<BridgeOptions, "key" | "model" | "reasoning" | "limits" | "onViolation" | "onLimit"> } = {}): PentestModel {
+  if ((options.platform ?? process.platform) === "linux") return { ok: false, detail: LINUX_UNSUPPORTED };
+  if (!key.trim()) return { ok: false, detail: "Connect a Grok Build API key in Settings or set GROK_BUILD_API_KEY." };
+  return {
+    ok: true, label: "Grok Build", ref: "grok-build", model, api: "chat_completions", key: "",
+    bridge: grokBuildPentestBridge(key, model, reasoning, { ...options.bridge, ...(options.platform ? { platform: options.platform } : {}) }),
+  };
 }

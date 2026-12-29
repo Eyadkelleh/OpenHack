@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { request } from "node:http";
 import type { CliRequest, CliRunner } from "../../src/providers/cli-process";
-import { decodeEnvelope, encodeTurn, grokBuildPentestBridge, startPentestBridge, type PentestBridge } from "../../src/providers/grok-build/bridge";
+import { LINUX_UNSUPPORTED, decodeEnvelope, encodeTurn, grokBuildPentestBridge, grokBuildPentestModel, startPentestBridge, type PentestBridge } from "../../src/providers/grok-build/bridge";
 
 const KEY = "crsr_secret-sensitive-fragment";
+const LIMITS = { calls: 500, tokens: 20_000_000 };
 const SIDECAR = "/runtime/sidecar.mjs";
 const prepare = async () => SIDECAR;
 const BASH = {
@@ -47,7 +48,7 @@ async function post(bridge: PentestBridge, body: unknown, headers: Record<string
 
 async function withBridge(outputs: string[], run: (bridge: PentestBridge, requests: CliRequest[], violations: number[]) => Promise<void>) {
   const requests: CliRequest[] = [], violations: number[] = [];
-  const bridge = await startPentestBridge({ key: KEY, model: "grok-4.7", reasoning: "high", runner: runner(outputs, requests), prepare, platform: "darwin", onViolation: () => { violations.push(1); } });
+  const bridge = await startPentestBridge({ limits: LIMITS, key: KEY, model: "grok-4.7", reasoning: "high", runner: runner(outputs, requests), prepare, platform: "darwin", onViolation: () => { violations.push(1); } });
   try { await run(bridge, requests, violations); } finally { await bridge.close(); }
 }
 
@@ -122,7 +123,7 @@ describe("Grok Build pentest bridge: server", () => {
       expect(input).toMatchObject({ action: "run", apiKey: KEY, model: "grok-4.7", reasoning: "high" });
       expect(input.prompt).not.toContain(KEY);
       expect(input.prompt).not.toContain(bridge.token);
-      expect(bridge.usage()).toEqual({ turns: 1, input: 11, output: 5, cached: 3 });
+      expect(bridge.usage()).toEqual({ calls: 1, tokens: 19, input: 11, output: 5, cached: 3 });
     });
   });
 
@@ -190,7 +191,7 @@ describe("Grok Build pentest bridge: server", () => {
       request.onStdoutLine?.(stdout);
       return { stdout, stderr: "", exitCode: 0 };
     };
-    const bridge = await startPentestBridge({ key: KEY, model: "grok-4.7", runner: slow, prepare, platform: "darwin", concurrency: 2 });
+    const bridge = await startPentestBridge({ limits: LIMITS, key: KEY, model: "grok-4.7", runner: slow, prepare, platform: "darwin", concurrency: 2 });
     try {
       const answers = await Promise.all(Array.from({ length: 5 }, () => post(bridge, chat())));
       expect(answers.every(answer => answer.status === 200)).toBe(true);
@@ -199,7 +200,7 @@ describe("Grok Build pentest bridge: server", () => {
   });
 
   const VIOLATION = JSON.stringify({ type: "violation", kind: "tool_call" });
-  const start = (run: CliRunner, violations: number[]) => startPentestBridge({ key: KEY, model: "grok-4.7", runner: run, prepare, platform: "darwin", onViolation: () => { violations.push(1); } });
+  const start = (run: CliRunner, violations: number[]) => startPentestBridge({ limits: LIMITS, key: KEY, model: "grok-4.7", runner: run, prepare, platform: "darwin", onViolation: () => { violations.push(1); } });
 
   test("keeps a violation that arrives as the engine drops its request", async () => {
     const violations: number[] = [];
@@ -271,10 +272,10 @@ describe("Grok Build pentest bridge: server", () => {
 
   test("listens only on loopback, and not on native Linux yet", async () => {
     for (const host of ["0.0.0.0", "::", "192.168.1.20", "example.com"]) {
-      await expect(startPentestBridge({ key: KEY, model: "grok-4.7", host, platform: "darwin" })).rejects.toThrow("loopback");
+      await expect(startPentestBridge({ limits: LIMITS, key: KEY, model: "grok-4.7", host, platform: "darwin" })).rejects.toThrow("loopback");
     }
-    await expect(startPentestBridge({ key: KEY, model: "grok-4.7", platform: "linux" })).rejects.toThrow("not supported on Linux yet");
-    const local = await startPentestBridge({ key: KEY, model: "grok-4.7", host: "localhost", platform: "win32" });
+    await expect(startPentestBridge({ limits: LIMITS, key: KEY, model: "grok-4.7", platform: "linux" })).rejects.toThrow("not supported on Linux yet");
+    const local = await startPentestBridge({ limits: LIMITS, key: KEY, model: "grok-4.7", host: "localhost", platform: "win32" });
     await local.close();
   });
 
@@ -296,9 +297,96 @@ describe("Grok Build pentest bridge: server", () => {
 
   test("its token means nothing once the run ends", async () => {
     const open = grokBuildPentestBridge(KEY, "grok-4.7", undefined, { runner: runner([]), prepare, platform: "darwin" });
-    const bridge = await open({ onViolation() {} });
+    const bridge = await open({ limits: LIMITS, onViolation() {}, onLimit() {} });
     await bridge.close();
     await expect(fetch(`${bridge.baseUrl}/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${bridge.token}` }, body: "{}" })).rejects.toThrow();
-    await expect(startPentestBridge({ key: " ", model: "grok-4.7" })).rejects.toThrow("Grok Build API key");
+    await expect(startPentestBridge({ limits: LIMITS, key: " ", model: "grok-4.7" })).rejects.toThrow("Grok Build API key");
+  });
+});
+
+describe("Grok Build pentest bridge: model limits", () => {
+  const answer = (tokens: number) => JSON.stringify({ type: "result", status: "finished", text: "", structured: { response: { kind: "message", content: "ok" } }, usage: { input: tokens, output: 0, cached: 0 } });
+  /** A sidecar that holds each turn until released, so tests control what is in flight. */
+  function held(tokens: number) {
+    const waiting: (() => void)[] = [];
+    let started = 0;
+    const run: CliRunner = async request => {
+      started += 1;
+      await new Promise<void>(resolve => waiting.push(resolve));
+      const stdout = answer(tokens);
+      request.onStdoutLine?.(stdout);
+      return { stdout, stderr: "", exitCode: 0 };
+    };
+    return { run, started: () => started, waiting: () => waiting.length, release: () => { for (const go of waiting.splice(0)) go(); }, releaseOne: () => waiting.shift()?.() };
+  }
+  const until = async (check: () => boolean) => { for (let i = 0; i < 200 && !check(); i++) await Bun.sleep(5); };
+
+  test("never starts more model calls than the limit, parallel turns included", async () => {
+    const reached: string[] = [];
+    const sidecar = held(10);
+    const bridge = await startPentestBridge({ key: KEY, model: "grok-4.7", runner: sidecar.run, prepare, platform: "darwin", concurrency: 4, limits: { calls: 3, tokens: 1_000_000 }, onLimit: which => reached.push(which) });
+    try {
+      const answers = Array.from({ length: 6 }, () => post(bridge, chat()));
+      await until(() => sidecar.started() === 3 && reached.length === 1);
+      sidecar.release();
+      const statuses = (await Promise.all(answers)).map(answer => answer.status).sort();
+      expect(statuses).toEqual([200, 200, 200, 403, 403, 403]);
+      expect(sidecar.started()).toBe(3);
+      expect(reached).toEqual(["calls"]);
+      expect(bridge.usage()).toMatchObject({ calls: 3, tokens: 30 });
+      const refused = await post(bridge, chat());
+      expect(JSON.parse(refused.text).error.code).toBe("limit_reached");
+    } finally { await bridge.close(); }
+  });
+
+  test("passes the token limit by no more than the turns already in flight", async () => {
+    const reached: string[] = [];
+    const sidecar = held(80);
+    const bridge = await startPentestBridge({ key: KEY, model: "grok-4.7", runner: sidecar.run, prepare, platform: "darwin", concurrency: 2, limits: { calls: 100, tokens: 100 }, onLimit: which => reached.push(which) });
+    try {
+      const answers = Array.from({ length: 5 }, () => post(bridge, chat()));
+      await until(() => sidecar.waiting() === 2);
+      // The first turn ends under the limit (80), so a third starts beside the second.
+      sidecar.releaseOne();
+      await until(() => sidecar.started() === 3 && sidecar.waiting() === 2);
+      // The second passes it (160): nothing new starts; the third, already in flight, still finishes.
+      sidecar.releaseOne();
+      await until(() => reached.length === 1);
+      sidecar.release();
+      const statuses = (await Promise.all(answers)).map(answer => answer.status).sort();
+      expect(statuses).toEqual([200, 200, 200, 403, 403]);
+      expect(sidecar.started()).toBe(3);
+      expect(reached).toEqual(["tokens"]);
+      // Over by exactly the one turn that was in flight when the limit was passed.
+      expect(bridge.usage().tokens).toBe(240);
+    } finally { await bridge.close(); }
+  });
+
+  test("counts corrections and failed turns as model calls", async () => {
+    const outputs = [result({ nope: 1 }), result({ response: { kind: "message", content: "ok" } }), JSON.stringify({ type: "error", kind: "NetworkError" })];
+    const bridge = await startPentestBridge({ key: KEY, model: "grok-4.7", runner: runner(outputs), prepare, platform: "darwin", limits: { calls: 3, tokens: 1_000_000 } });
+    try {
+      expect((await post(bridge, chat())).status).toBe(200);
+      expect((await post(bridge, chat())).status).toBe(502);
+      expect(bridge.usage().calls).toBe(3);
+      expect((await post(bridge, chat())).status).toBe(403);
+    } finally { await bridge.close(); }
+  });
+
+  test("needs limits within their maximum", async () => {
+    for (const limits of [undefined, { calls: 0, tokens: 100 }, { calls: 5001, tokens: 100 }, { calls: 10, tokens: 200_000_001 }]) {
+      await expect(startPentestBridge({ key: KEY, model: "grok-4.7", platform: "darwin", limits: limits as never })).rejects.toThrow("limits");
+    }
+  });
+
+  test("a Grok Build pentest model is refused on native Linux before anything starts", async () => {
+    let started = 0;
+    const counting: CliRunner = async () => { started += 1; throw new Error("unexpected"); };
+    expect(grokBuildPentestModel(KEY, "grok-4.7", undefined, { platform: "linux", bridge: { runner: counting, prepare } })).toEqual({ ok: false, detail: LINUX_UNSUPPORTED });
+    const model = grokBuildPentestModel(KEY, "grok-4.7", "high", { platform: "darwin", bridge: { runner: counting, prepare } });
+    expect(model).toMatchObject({ ok: true, label: "Grok Build", ref: "grok-build", api: "chat_completions", key: "" });
+    expect(JSON.stringify(model)).not.toContain(KEY);
+    expect(grokBuildPentestModel(" ", "grok-4.7", undefined, { platform: "darwin" })).toMatchObject({ ok: false });
+    expect(started).toBe(0);
   });
 });
