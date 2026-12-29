@@ -31,8 +31,12 @@ type SidecarLine = z.infer<typeof lineSchema>;
 function parseLine(line: string): SidecarLine {
   try { return lineSchema.parse(JSON.parse(line)); } catch { throw new Error("Grok Build returned an invalid event; the scan was stopped."); }
 }
-const nativeTool = () => new Error("Grok Build attempted a native tool action. The scan was stopped.");
-function sidecarError(kind: string): Error {
+/** The model tried to act on its own (a tool, shell, file or fetch event): the call was stopped. */
+export class NativeToolError extends Error {
+  constructor() { super("Grok Build attempted a native tool action. The scan was stopped."); this.name = "NativeToolError"; }
+}
+const nativeTool = () => new NativeToolError();
+export function sidecarError(kind: string): Error {
   switch (kind) {
     case "AuthenticationError": return new KeyRejectedError("Cursor rejected the Grok Build API key. Check it and try again.");
     case "RateLimitError": return new Error("Grok Build is rate limited. Try again shortly.");
@@ -59,10 +63,11 @@ export function sidecarEnvironment(home: string, source: NodeJS.ProcessEnv = pro
   };
 }
 
-interface SidecarCall { runner: CliRunner; prepare: (signal: AbortSignal) => Promise<string>; signal: AbortSignal; timeoutMs?: number }
+export interface SidecarCall { runner: CliRunner; prepare: (signal: AbortSignal) => Promise<string>; signal: AbortSignal; timeoutMs?: number }
+export type { SidecarLine };
 
 /** One sidecar process: the request (with the key) on stdin, JSON lines back. */
-async function callSidecar(request: Record<string, unknown>, call: SidecarCall): Promise<SidecarLine> {
+export async function callSidecar(request: Record<string, unknown>, call: SidecarCall): Promise<SidecarLine> {
   const sidecar = await call.prepare(call.signal);
   const home = await mkdtemp(join(tmpdir(), "openhack-grok-home-"));
   try {
