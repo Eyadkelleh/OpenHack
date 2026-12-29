@@ -133,7 +133,7 @@ export class LocalWorkspace {
   }
   /** The saved key slot for a provider ref: the ref itself for the API providers, custom:<id> for endpoints. */
   private keyForRef(ref: ProviderRef, credentials: ApiCredentials): string | undefined {
-    if (ref === "openai" || ref === "anthropic" || ref === "morph" || ref === "silkcompute") return credentials[ref];
+    if (ref === "openai" || ref === "anthropic" || ref === "morph" || ref === "silkcompute" || ref === "grok-build") return credentials[ref];
     if (isCustomRef(ref)) return credentials[customKeyName(customRefId(ref))];
     return undefined;
   }
@@ -331,7 +331,7 @@ export class LocalWorkspace {
   private async settingsView(settings: Settings): Promise<SettingsView> {
     const credentials = await readCredentials(this.home);
     const effective = effectiveCredentials(credentials);
-    const apiKeyConfigured = (settings.provider === "openai" || settings.provider === "anthropic" || settings.provider === "morph" || settings.provider === "silkcompute") && !!effective[settings.provider];
+    const apiKeyConfigured = (settings.provider === "openai" || settings.provider === "anthropic" || settings.provider === "morph" || settings.provider === "silkcompute" || settings.provider === "grok-build") && !!effective[settings.provider];
     return {...settings, home: this.home, apiKeyConfigured, providers: await providerStatuses(false, credentials, settings.customEndpoints ?? [])};
   }
   /**
@@ -515,12 +515,12 @@ export class LocalWorkspace {
     return {client, roleClients};
   }
   /**
-   * The ceilings a scan runs under: Codex and Claude Code run a program per agent, so they
-   * get at most 8 at once; the spend limit applies where the model's prices are known.
+   * The ceilings a scan runs under: Codex, Claude Code and Grok Build run a program per agent,
+   * so they get at most 8 at once; the spend limit applies where the model's prices are known.
    */
   private async scanLimits(settings: Settings, roleModels?: ScanRoleModels): Promise<ScanLimits> {
     const choices = [{provider: settings.provider, model: settings.model}, ...scanRoles.flatMap(role => roleModels?.[role] ? [roleModels[role]!] : [])];
-    const cli = choices.some(choice => choice.provider === "codex" || choice.provider === "claude-code");
+    const cli = choices.some(choice => choice.provider === "codex" || choice.provider === "claude-code" || choice.provider === "grok-build");
     const catalog = choices.some(choice => choice.provider === "morph")
       ? (this.checkProvider ? morphCatalog().catch(() => []) : Promise.resolve([])) : undefined;
     const priceCache = new Map<string, Promise<ScanLimits["prices"]>>();
@@ -528,7 +528,7 @@ export class LocalWorkspace {
       const key = `${provider}\0${model}`;
       if (!priceCache.has(key)) priceCache.set(key, provider === "morph" ? catalog!.then(items => morphPrices(items, model))
         : provider === "silkcompute" ? readCredentials(this.home).then(saved => silkComputePrices(effectiveCredentials(saved).silkcompute, model))
-        : provider === "codex" || provider === "claude-code" ? Promise.resolve(undefined)
+        : provider === "codex" || provider === "claude-code" || provider === "grok-build" ? Promise.resolve(undefined)
         : this.pentests.priceFor(model));
       return priceCache.get(key)!;
     };

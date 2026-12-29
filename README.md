@@ -90,6 +90,7 @@ Connect a provider in **Settings**, or use an environment variable or CLI login:
 | Custom OpenAI-compatible endpoint | Settings · Provider | | ✅ | ✅ | Wherever the endpoint bills |
 | Codex subscription | `codex login` | `--codex` | ✅ | ❌ | ChatGPT plan or API, depending on the login |
 | Claude Code subscription | `claude auth login` | `--claude-code` | ✅ | ❌ | Claude plan limits |
+| Grok Build | `GROK_BUILD_API_KEY` or `CURSOR_API_KEY`, and Node 22.13+ | `--grok-build` | ✅ | ❌ | Cursor account |
 
 **Choosing a model:**
 
@@ -108,6 +109,8 @@ Changing the provider selects its default model. Resumed scans keep their origin
 **OpenCode** uses its [Go inference gateway](https://opencode.ai/docs/console/gateways/) with a personal or workspace API key that has Go access, and counts toward that plan's usage limits. It lists the [Go models](https://opencode.ai/docs/console/api/models/) that support tools. Source excerpts go to the gateway and the model it serves.
 
 <sub>Icon sources: Gemini from [About Gemini](https://gemini.google.com/about/) via [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Google_Gemini_icon_2025.svg); OpenCode from its [official favicon](https://opencode.ai/favicon.svg).</sub>
+
+**Grok Build** is optional and runs Grok, Claude, GPT and Cursor's other models through Cursor's agent SDK (`@cursor/sdk`) with a Cursor API key. It needs Node 22.13 or later. On first use OpenHack downloads the pinned SDK release from npm, checks each file against its published SHA-512, and installs it under `runtimes/` in the data folder. Each scan turn runs in a separate Node process with no built-in tools, no MCP servers, no Cursor settings and an empty file system, so the model can only answer; OpenHack runs the source tools it asks for, as it does for subscriptions. Cursor receives the prompts, which carry source excerpts, and the key. The key reaches that process on standard input only, and the SDK's transcripts stay in a temporary folder that is deleted after each turn.
 
 **Subscriptions** need a current version of the official Codex or Claude Code CLI. OpenHack runs it in an isolated temporary directory with its execution tools disabled, and never copies its login tokens. Scans can be slower because each tool round starts the CLI again.
 

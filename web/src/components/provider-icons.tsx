@@ -135,6 +135,12 @@ export function ProviderIcon({
           {...props}
         />
       );
+    case "grok-build":
+      return <BrandMark brand="xai" {...props} />;
+    default: {
+      const unhandled: never = provider;
+      return unhandled;
+    }
   }
 }
 
