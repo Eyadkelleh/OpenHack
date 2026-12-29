@@ -422,12 +422,17 @@ export function parseAnswer<T>(provider: "codex" | "claude", output: string, tas
   return {envelope: parseEnvelope(structured, text, taskSchema, toolSet), input, output: tokens, cached};
 }
 
+/** A reply that is not a valid response envelope. */
+export class InvalidEnvelopeError extends Error {
+  constructor(message: string) { super(message); this.name = "InvalidEnvelopeError"; }
+}
+
 /** The envelope in a structured value, else in the reply text, checked against the task schema. */
 export function parseEnvelope<T>(structured: unknown, text: string | undefined, taskSchema: z.ZodType<T>, toolSet: ToolSet = scanToolSet): Envelope<T> {
   const invalid = "Subscription CLI returned invalid scanner output; this pass is incomplete.";
   let value: unknown;
   try { value = structured ?? JSON.parse(text ?? ""); }
-  catch { throw new Error(invalid); }
+  catch { throw new InvalidEnvelopeError(invalid); }
   const checked = createEnvelopeSchema(taskSchema, toolSet).safeParse(value);
   if (!checked.success) {
     const response = record(record(value)?.response);
@@ -437,7 +442,7 @@ export function parseEnvelope<T>(structured: unknown, text: string | undefined, 
         calls.some(call => !toolSet.callSchema.safeParse(call).success)) {
       throw new InvalidSourceToolCall(validationIssues(checked.error.issues, taskSchema, toolSet));
     }
-    throw new Error(`${invalid} ${validationIssues(checked.error.issues, taskSchema, toolSet)}`);
+    throw new InvalidEnvelopeError(`${invalid} ${validationIssues(checked.error.issues, taskSchema, toolSet)}`);
   }
   const response = checked.data.response;
   return response.kind === "tools"

@@ -7,7 +7,7 @@ import { z } from "zod";
 import { effectiveCredentials, environmentVariable } from "../../src/core/credentials";
 import type { AgentOptions } from "../../src/harnesses/code-scanning/openai";
 import type { CliRequest, CliRunner } from "../../src/providers/cli-process";
-import { GrokBuildClient, listGrokBuildModels, probeGrokBuild, sidecarEnvironment } from "../../src/providers/grok-build/client";
+import { GrokBuildClient, listGrokBuildModels, probeGrokBuild, sidecarEnvironment, unfenced } from "../../src/providers/grok-build/client";
 import { packagesFor, prepareRuntime, supportedNode, type RuntimePackage } from "../../src/providers/grok-build/runtime";
 import { sidecarSource } from "../../src/providers/grok-build/sidecar";
 import { createClient } from "../../src/providers";
@@ -106,8 +106,9 @@ describe("Grok Build provider", () => {
     expect(String(error.message)).not.toContain(KEY);
     const limited = new GrokBuildClient(KEY, "grok-4.7", undefined, { runner: runner([JSON.stringify({ type: "error", kind: "RateLimitError" })]), prepare });
     await expect(limited.run(options())).rejects.toThrow("rate limited");
-    const invalid = new GrokBuildClient(KEY, "grok-4.7", undefined, { runner: runner([result(null, { status: "error", errorCode: "structured_output_invalid", structured: undefined, text: "" })]), prepare });
-    await expect(invalid.run(options())).rejects.toThrow("invalid scanner output");
+    const failed = () => result(null, { status: "error", errorCode: "structured_output_invalid", structured: undefined, text: "" });
+    const invalid = new GrokBuildClient(KEY, "grok-4.7", undefined, { runner: runner([failed(), failed(), failed()]), prepare });
+    await expect(invalid.run(options())).rejects.toThrow("response format");
   });
 
   test("needs a key, a valid reasoning level and Node 22.13 or later", async () => {
@@ -158,6 +159,92 @@ describe("Grok Build provider", () => {
     expect(sidecarSource).toContain("emptyFs()");
     expect(sidecarSource).toContain("settingSources: []");
     expect(sidecarSource).not.toMatch(/\.message\b/);
+  });
+});
+
+describe("Grok Build answers in the wrong format", () => {
+  const prose = (text: string) => JSON.stringify({ type: "result", status: "finished", text, usage: { input: 5, output: 3, cached: 1 } });
+
+  test("asks again after prose, with the envelope restated, and counts every attempt's usage", async () => {
+    const requests: CliRequest[] = [], usage: number[][] = [];
+    let budgetChecks = 0;
+    const client = new GrokBuildClient(KEY, "composer-2.5", undefined, { runner: runner([prose("Sure! The file exports a constant."), result(envelope({ summary: "Checked" }))], requests), prepare });
+    const answer = await client.run(options({ onUsage: (input, out, cached) => { usage.push([input, out, cached ?? 0]); }, beforeRequest: async () => { budgetChecks++; } }));
+    expect(answer.summary).toBe("Checked");
+    const [first, second] = sidecarRequests(requests).map(request => JSON.parse(request.input!));
+    expect(second.prompt.startsWith(first.prompt)).toBe(true);
+    expect(second.prompt).toContain("not a valid response envelope");
+    expect(second.prompt).toContain('"kind":"result"');
+    expect(usage).toEqual([[5, 3, 1], [13, 7, 2]]);
+    expect(budgetChecks).toBe(2);
+  });
+
+  test("accepts an envelope in a single code fence, still validated", async () => {
+    const fenced = (value: unknown) => prose("```json\n" + JSON.stringify(value) + "\n```");
+    const requests: CliRequest[] = [];
+    const answer = await new GrokBuildClient(KEY, "kimi-k2.7-code", undefined, { runner: runner([fenced(envelope({ summary: "Fenced" }))], requests), prepare }).run(options());
+    expect(answer.summary).toBe("Fenced");
+    expect(sidecarRequests(requests)).toHaveLength(1);
+    expect(unfenced("Here it is:\n```json\n{}\n```")).toBe("Here it is:\n```json\n{}\n```");
+    expect(unfenced("```\n{}\n```\n```\n{}\n```")).toBe("```\n{}\n```\n```\n{}\n```");
+    const wrong = new GrokBuildClient(KEY, "kimi-k2.7-code", undefined, { runner: runner([fenced({ answer: 1 }), fenced({ answer: 2 }), fenced({ answer: 3 })]), prepare });
+    await expect(wrong.run(options())).rejects.toThrow("response format");
+  });
+
+  test("gives up after two retries with a message that names Grok Build and suggests a structured model", async () => {
+    const requests: CliRequest[] = [];
+    const client = new GrokBuildClient(KEY, "gemini-3-pro", undefined, { runner: runner([prose("one"), prose("two"), prose("three"), prose("four")], requests), prepare });
+    const error = await client.run(options()).then(() => new Error("resolved"), (caught: Error) => caught);
+    expect(error.message).toContain("Grok Build");
+    expect(error.message).toContain("gemini-3-pro");
+    expect(error.message).toContain("Grok, GPT or Claude");
+    expect(error.message).not.toContain("Subscription CLI");
+    expect(sidecarRequests(requests)).toHaveLength(3);
+  });
+
+  test("stops retrying when the scan is cancelled or out of budget", async () => {
+    const controller = new AbortController(), requests: CliRequest[] = [];
+    let calls = 0;
+    const cancelling: CliRunner = async request => {
+      requests.push(request);
+      if (request.args.includes("--version")) return { stdout: "v22.24.0", stderr: "", exitCode: 0 };
+      if (++calls === 2) { controller.abort(); throw new Error("Subscription CLI request cancelled."); }
+      return { stdout: prose("prose"), stderr: "", exitCode: 0 };
+    };
+    await expect(new GrokBuildClient(KEY, "composer-2.5", undefined, { runner: cancelling, prepare }).run(options({ signal: controller.signal }))).rejects.toThrow();
+    expect(controller.signal.aborted).toBe(true);
+    expect(sidecarRequests(requests)).toHaveLength(2);
+    const budget: CliRequest[] = [];
+    let checks = 0;
+    const spent = new GrokBuildClient(KEY, "composer-2.5", undefined, { runner: runner([prose("prose"), prose("prose")], budget), prepare });
+    await expect(spent.run(options({ beforeRequest: async () => { if (++checks === 2) throw new Error("Scan spend limit reached."); } }))).rejects.toThrow("spend limit");
+    expect(sidecarRequests(budget)).toHaveLength(1);
+  });
+
+  test("leaves invalid source-tool arguments to the shared source correction", async () => {
+    const requests: CliRequest[] = [];
+    const bad = { response: { kind: "tools", toolCalls: [{ name: "read_file", args: { path: "app.ts", start: 0 } }] } };
+    const client = new GrokBuildClient(KEY, "composer-2.5", undefined, { runner: runner([result(bad), result(envelope({ summary: "Fixed" }))], requests), prepare });
+    expect((await client.run(options())).summary).toBe("Fixed");
+    const second = JSON.parse(sidecarRequests(requests)[1]!.input!).prompt as string;
+    expect(second).toContain("source request batch was rejected");
+    expect(second).not.toContain("not a valid response envelope");
+  });
+
+  test("never retries native tool activity, a rejected key or unreadable output", async () => {
+    const cases: [string, string | (new (...args: never[]) => Error)][] = [
+      [output(prose("prose"), JSON.stringify({ type: "violation", kind: "tool_call" })), "native tool"],
+      [output(event("tool_call"), prose("prose")), "native tool"],
+      [JSON.stringify({ type: "error", kind: "AuthenticationError" }), KeyRejectedError],
+      ["not json", "invalid event"],
+    ];
+    for (const [stdout, expected] of cases) {
+      const requests: CliRequest[] = [];
+      const client = new GrokBuildClient(KEY, "composer-2.5", undefined, { runner: runner([stdout, result(envelope({ summary: "x" }))], requests), prepare });
+      const error = await client.run(options()).then(() => new Error("resolved"), (caught: Error) => caught);
+      if (typeof expected === "string") expect(error.message).toContain(expected); else expect(error).toBeInstanceOf(expected);
+      expect(sidecarRequests(requests)).toHaveLength(1);
+    }
   });
 });
 

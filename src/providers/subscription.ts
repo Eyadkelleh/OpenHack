@@ -49,7 +49,7 @@ export async function probeSubscriptionLogin(provider: SubscriptionProvider, opt
 export interface EnvelopeTurn<T> {
   prompt: string; instructions: string; schema: string; schemaFile: string; instructionsFile: string; cwd: string;
   readiness: SubscriptionReadiness; toolSet: ToolSet; taskSchema: z.ZodType<T>; signal: AbortSignal;
-  onUsage: AgentOptions<T>["onUsage"];
+  onUsage: AgentOptions<T>["onUsage"]; beforeRequest: AgentOptions<T>["beforeRequest"];
 }
 
 export abstract class SubscriptionClient implements AgentClient {
@@ -136,7 +136,7 @@ export abstract class SubscriptionClient implements AgentClient {
         if (Buffer.byteLength(prompt) > 8 * 1024 * 1024) throw new Error("Subscription scan context exceeded its limit; this pass is incomplete.");
         let envelope: Envelope<T>;
         try {
-          envelope = await this.invoke({prompt, instructions, schema, schemaFile, instructionsFile, cwd: directory, readiness, toolSet, taskSchema: options.schema, signal: options.signal, onUsage: options.onUsage});
+          envelope = await this.invoke({prompt, instructions, schema, schemaFile, instructionsFile, cwd: directory, readiness, toolSet, taskSchema: options.schema, signal: options.signal, onUsage: options.onUsage, beforeRequest: options.beforeRequest});
         } catch (error) {
           options.signal.throwIfAborted();
           if (error instanceof InvalidSourceToolCall || (this.provider === "claude" && error instanceof ClaudeSourceCorrection)) {
