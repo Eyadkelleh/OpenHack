@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { ReasoningEffort } from "../../harnesses/code-scanning/openai";
 import type { ProviderModel } from "../../shared/providers";
 import { runCli, subscriptionEnvironment, type CliRunner } from "../cli-process";
-import { parseEnvelope, type Envelope } from "../cli-protocol";
+import { InvalidEnvelopeError, parseEnvelope, type Envelope } from "../cli-protocol";
 import { KeyRejectedError } from "../models";
 import { SubscriptionClient, type EnvelopeTurn, type SubscriptionOptions, type SubscriptionReadiness } from "../subscription";
 import { prepareRuntime, supportedNode } from "./runtime";
@@ -121,6 +121,16 @@ export async function listGrokBuildModels(key: string | undefined, options: { ru
     .map(({ model }) => ({ id: model.id, label: model.label || model.id }));
 }
 
+/** Models without structured output can drift into prose; each turn may be asked again this many times. */
+const FORMAT_RETRIES = 2;
+const formatCorrection = (schema: string) => `Coordinator: your previous reply was not a valid response envelope, so it was discarded and nothing ran. Reply with exactly one JSON object and nothing else: no prose and no code fences. It must be {"response":{"kind":"tools","toolCalls":[...]}} to request source tools, or {"response":{"kind":"result","result":TASK_RESULT_OBJECT}} to finish, and it must match this JSON Schema:\n${schema}`;
+
+/** The body of a reply that is exactly one fenced code block; any other text is returned unchanged. */
+export function unfenced(text: string): string {
+  const match = text.trim().match(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/);
+  return match && !match[1]!.includes("```") ? match[1]! : text;
+}
+
 /**
  * Grok Build models through @cursor/sdk. Each turn is a fresh local agent with
  * no built-in tools, no MCP, no settings and an empty in-memory file tree; it
@@ -139,16 +149,29 @@ export class GrokBuildClient extends SubscriptionClient {
   protected args(): string[] { return []; }
   protected probe(signal: AbortSignal): Promise<SubscriptionReadiness> { return probeGrokBuild(this.runner, signal); }
   protected async invoke<T>(turn: EnvelopeTurn<T>): Promise<Envelope<T>> {
+    let prompt = turn.prompt;
+    for (let attempt = 0; ; attempt++) {
+      if (attempt > 0) { turn.signal.throwIfAborted(); await turn.beforeRequest?.(); turn.signal.throwIfAborted(); }
+      try { return await this.attempt(turn, prompt); }
+      catch (error) {
+        if (!(error instanceof InvalidEnvelopeError)) throw error;
+        if (attempt >= FORMAT_RETRIES) throw new Error(`Grok Build's ${this.model} model did not answer in OpenHack's response format, even after being asked again; this pass is incomplete. Choose a Grok, GPT or Claude model, which return structured output.`);
+        prompt = `${turn.prompt}\n\n${formatCorrection(turn.schema)}`;
+        if (Buffer.byteLength(prompt) > 8 * 1024 * 1024) throw new Error("Grok Build scan context exceeded its limit; this pass is incomplete.");
+      }
+    }
+  }
+  private async attempt<T>(turn: EnvelopeTurn<T>, prompt: string): Promise<Envelope<T>> {
     const final = await callSidecar(
-      { action: "run", apiKey: this.key, model: this.model, ...(this.reasoning ? { reasoning: this.reasoning } : {}), prompt: turn.prompt, outputSchema: JSON.parse(turn.schema) },
+      { action: "run", apiKey: this.key, model: this.model, ...(this.reasoning ? { reasoning: this.reasoning } : {}), prompt, outputSchema: JSON.parse(turn.schema) },
       { runner: this.runner, prepare: this.prepare, signal: turn.signal, timeoutMs: this.options.timeoutMs },
     );
     if (final.type !== "result") throw sidecarError("Failed");
     turn.onUsage(final.usage.input, final.usage.output, final.usage.cached);
     if (final.status !== "finished") {
-      if (final.errorCode?.startsWith("structured_output")) throw new Error("Grok Build returned invalid scanner output; this pass is incomplete.");
+      if (final.errorCode?.startsWith("structured_output")) throw new InvalidEnvelopeError("Grok Build returned invalid scanner output.");
       throw sidecarError(final.errorCode === "run_limit_reached" ? "RunLimitReachedError" : "Failed");
     }
-    return parseEnvelope(final.structured, final.text, turn.taskSchema, turn.toolSet);
+    return parseEnvelope(final.structured, final.structured === undefined ? unfenced(final.text) : final.text, turn.taskSchema, turn.toolSet);
   }
 }
