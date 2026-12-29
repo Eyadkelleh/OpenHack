@@ -8,7 +8,7 @@ export const providerDefinitions: Record<ProviderId, {label: string; defaultMode
   morph: {label: "Morph", defaultModel: "morph-glm53-744b", description: "Uses your Morph API key. Open models served by Morph, billed to your Morph account.", pentests: true},
   codex: {label: "Codex", defaultModel: "gpt-6-sol", description: "Uses your installed Codex CLI and its existing login. ChatGPT plan limits or API billing apply based on that login.", pentests: false},
   "claude-code": {label: "Claude Code", defaultModel: "claude-opus-4-8", description: "Uses your installed Claude Code CLI and its Claude login. Your plan's usage limits apply.", pentests: false},
-  "grok-build": {label: "Grok Build", defaultModel: "grok-4.7", description: "Uses your Cursor API key through the Grok Build SDK, which runs on Node 22.13 or later. Billed to your Cursor account. Scans only.", pentests: false},
+  "grok-build": {label: "Grok Build", defaultModel: "grok-4.7", description: "Uses your Cursor API key through the Grok Build SDK, which runs on Node 22.13 or later. Billed to your Cursor account. Pentests send their prompts to Cursor; not on native Linux.", pentests: true},
 };
 /** Providers that can run pentests (custom endpoints can too). Grok Build joins when its isolation is confirmed. */
 export const PENTEST_PROVIDERS = providerIds.filter(id => providerDefinitions[id].pentests);

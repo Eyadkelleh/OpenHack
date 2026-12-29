@@ -103,7 +103,7 @@ openhack scan /path/to/project --grok-build
 
 A custom endpoint is set up in **Settings · Provider**: its name, base URL (usually ending in `/v1`), API (Chat Completions for most gateways and model servers, Responses for OpenAI and Azure OpenAI), and how it takes its key. It works with gateways such as OpenRouter or LiteLLM and with model servers on your machine such as vLLM, Ollama or LM Studio. When the endpoint cannot list its models, type the model ID in Settings; scans and the assistant refuse to use an endpoint that has no model and say so. Scans need a model that supports tool calling.
 
-Source scans work with every provider above. Pentests need OpenAI, Morph, or an OpenAI-compatible endpoint (hosted or custom); a Codex or Claude Code subscription cannot run a pentest yet, and neither can Grok Build.
+Source scans work with every provider above. Pentests need OpenAI, Morph, Grok Build, or an OpenAI-compatible endpoint (hosted or custom); a Codex or Claude Code subscription cannot run a pentest yet. See [Pentests on Grok Build](#pentests-on-grok-build) for what a Grok Build pentest sends to Cursor and how its cost is limited.
 
 Grok Build runs Grok, Claude, GPT and Cursor's other models through Cursor's agent SDK (`@cursor/sdk`). On first use OpenHack downloads the pinned SDK release from npm, checks each file against its published SHA-512, and installs it under the data folder in `runtimes/`. Each scan turn then runs in a separate Node process with no built-in tools, no MCP servers, no Cursor settings and an empty file system, so the model can only answer; OpenHack runs the source tools it asks for, as it does for Codex and Claude Code. The prompts, which carry source excerpts, and the key go to Cursor. The key is handed to that process on standard input, never in its arguments or environment, and the SDK's transcripts land in a temporary home that is deleted after each turn. Error messages from Cursor are reduced to their kind before OpenHack shows them.
 
@@ -158,13 +158,11 @@ Only test systems you are authorized to test. Each engagement records who author
 What a pentest needs:
 
 - **Docker**, running (Docker Desktop, OrbStack or Colima). When one is installed but stopped, the Pentests page starts it. When none is installed, the page links to [Docker's install page](https://docs.docker.com/get-started/get-docker/); OpenHack does not download or install Docker for you.
-- **A model** from OpenAI, Morph or a custom OpenAI-compatible endpoint. Pentests use the default provider when it can run them, otherwise the first of those that is connected.
+- **A model** from OpenAI, Morph, Grok Build or a custom OpenAI-compatible endpoint. Pentests use the default provider when it can run them, otherwise the first of those that is connected.
 
 Nothing else is installed by hand. The pentest engine runs in its own container, so no Python is needed. Its three images (the engine, the agent's sandbox with a browser and testing tools, and the egress proxy) are downloaded before the first pentest and reused after that; a build that has not been published builds them locally instead.
 
-### Pentests on Grok Build (not available yet)
-
-Grok Build cannot run pentests in this release. Support is built but stays off until a test run confirms that the model has no tools of its own. When it is on, this is how it works:
+### Pentests on Grok Build
 
 - **What goes to Cursor.** The model runs on Cursor's servers, so every prompt of the test goes to Cursor: the target's URL, scope and responses, and the test accounts' usernames, passwords and headers when the tester uses them. The Cursor key stays in OpenHack on your machine; the pentest container gets only a token for its run. The dashboard and the Assistant's approval card say this where you confirm a run, and a run starts only from a confirmation that said it.
 - **Cost.** OpenHack can't see Cursor's prices, so it can't show or limit a run's cost in money; Cursor bills your account. Each run instead stops at a limit on model calls (500 by default, at most 5,000) and tokens (20 million by default, at most 200 million), which you set in the pentest's Settings. Every call counts, retries and parallel testers included. A run that reaches a limit ends with the findings confirmed until then and can't be resumed.

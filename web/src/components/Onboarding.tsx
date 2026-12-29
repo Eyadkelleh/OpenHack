@@ -132,7 +132,7 @@ const setupOptions: SetupOption[] = [
   { key: "openai", kind: "api", provider: "openai", label: "OpenAI API key", hint: "Billed to your OpenAI API account" },
   { key: "anthropic", kind: "api", provider: "anthropic", label: "Anthropic API key", hint: "Billed to your Anthropic API account" },
   { key: "morph", kind: "api", provider: "morph", label: "Morph", hint: "API key" },
-  { key: "grok-build", kind: "api", provider: "grok-build", label: "Grok Build", hint: "Cursor API key, billed to your Cursor account. Scans only" },
+  { key: "grok-build", kind: "api", provider: "grok-build", label: "Grok Build", hint: "Cursor API key, billed to your Cursor account" },
   // Hosted OpenAI-compatible presets, shared with Settings · Provider.
   ...PROVIDER_PRESETS.map((preset): SetupOption => ({ key: preset.key, kind: "preset", brand: preset.brand, label: preset.label, hint: "API key", baseUrl: preset.baseUrl })),
   { key: "custom", kind: "custom", label: "Other OpenAI-compatible endpoint", hint: "A gateway, or a model server on this machine" },

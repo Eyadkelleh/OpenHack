@@ -44,8 +44,8 @@ const sidecarRequests = (requests: CliRequest[]) => requests.filter(request => r
 const exists = (path: string) => stat(path).then(() => true, () => false);
 
 describe("Grok Build provider", () => {
-  test("is a scan-only provider", () => {
-    expect(providerDefinitions["grok-build"].pentests).toBe(false);
+  test("scans and runs pentests", () => {
+    expect(providerDefinitions["grok-build"].pentests).toBe(true);
     expect(createClient({ provider: "grok-build", model: "grok-4.7" } as Settings, { "grok-build": KEY })).toBeInstanceOf(GrokBuildClient);
   });
 
